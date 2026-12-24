@@ -6,7 +6,9 @@ struct Mode: Equatable, Codable, CustomStringConvertible {
     let w, h, pixelsW, pixelsH: Int
     let refresh: Double
     let number: Int32
+}
 
+extension Mode {
     init(_ mode: CGDisplayMode) {
         w = mode.width
         h = mode.height
@@ -105,6 +107,27 @@ struct Journal: Codable {
     var virtualUUID: String?
     var ownedLayout: [Screen]?
 
+    /// WindowServer can restore the previous streaming arrangement during hot-plug.
+    /// Derive it from the pre-attach snapshot, never from an untrusted new topology.
+    func plannedLayout(_ current: [Screen], adding id: UInt32, target: Target, width: Int32) throws -> [Screen] {
+        guard original.count == 1, var physical = original.first, physical.id != id,
+              width > 0, current.count == 2,
+              var virtual = current.first(where: { $0.id == id }),
+              virtual.uuid == virtualUUID, virtual.usable, virtual.mode.matches(target)
+        else { throw Failure("external_layout_changed") }
+        physical.main = false
+        physical.x = -width
+        physical.y = 0
+        virtual.main = true
+        virtual.x = 0
+        virtual.y = 0
+        let planned = [physical, virtual].sorted { $0.uuid < $1.uuid }
+        guard current == planned || current.filter({ $0.id != id }) == original else {
+            throw Failure("external_layout_changed")
+        }
+        return planned
+    }
+
     // Never replay a snapshot onto a new screen, changed mirror group, changed
     // user mode or external layout. The physical outputs stay online throughout.
     func canUndo(_ current: [Screen]) -> Bool {
@@ -160,6 +183,7 @@ public final class DisplayManager: OutputDriver {
         guard owned == nil else { throw Failure("already_owned") }
         try restore()
         let before = try Self.initialLayout()
+        let width = Int32(CGDisplayBounds(before[0].id).width)
         var record = Journal(original: before)
         try save(record)
         guard let output = SDBOutput(width: UInt32(target.width), height: UInt32(target.height),
@@ -184,21 +208,14 @@ public final class DisplayManager: OutputDriver {
             return SDBProfile(id) == srgb
         }
         let current = try Screen.read()
-        guard current.filter({ $0.id != id }) == before,
-              current.contains(where: { $0.id == id && $0.usable && $0.mode.matches(target) })
-        else { throw Failure("external_layout_changed") }
-        var expected = current
-        for i in expected.indices {
-            let isNew = expected[i].id == id
-            expected[i].main = isNew
-            expected[i].x = isNew ? 0 : -Int32(CGDisplayBounds(expected[i].id).width)
-            expected[i].y = 0
-        }
+        let expected = try record.plannedLayout(current, adding: id, target: target, width: width)
         record.ownedLayout = expected
         try save(record)
-        try transaction { config in
-            try setOrigin(config, id, 0, 0)
-            for s in expected where s.id != id { try setOrigin(config, s.id, s.x, s.y) }
+        if current != expected {
+            try transaction { config in
+                try setOrigin(config, id, 0, 0)
+                for s in expected where s.id != id { try setOrigin(config, s.id, s.x, s.y) }
+            }
         }
         try waitFor("layout_readback", until: deadline) { self.check(id, target) }
         lastEvent = "verified_srgb_hidpi_physical_connected"

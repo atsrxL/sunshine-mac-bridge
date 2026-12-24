@@ -55,6 +55,38 @@ final class LeaseTests: XCTestCase {
         XCTAssertEqual(driver.allocations, 2)
     }
 
+    func testRememberedLayoutMustMatchExactly() throws {
+        let panel = Screen(uuid: "a", id: 3, x: 0, y: 0,
+            mode: Mode(w: 1920, h: 1080, pixelsW: 1920, pixelsH: 1080, refresh: 50, number: 48),
+            active: true, online: true, main: true, mirrored: false, mirrors: 0)
+        let output = Screen(uuid: "b", id: 7, x: 1920, y: 0,
+            mode: Mode(w: 1520, h: 952, pixelsW: 3040, pixelsH: 1904, refresh: 60, number: 2),
+            active: true, online: true, main: false, mirrored: false, mirrors: 0)
+        var record = Journal(original: [panel], virtualUUID: output.uuid)
+        func plan(_ current: [Screen]) throws -> [Screen] {
+            try record.plannedLayout(current, adding: 7, target: Target(), width: 1920)
+        }
+        let planned = try plan([panel, output])
+        XCTAssertEqual(planned.map { $0.x }, [-1920, 0])
+        XCTAssertEqual(planned.map { $0.main }, [false, true])
+        XCTAssertEqual(try plan(planned), planned)
+        record.ownedLayout = planned
+        XCTAssertTrue(record.canUndo(planned))
+        XCTAssertEqual(record.original, [panel])
+        XCTAssertThrowsError(try plan(planned + [output]))
+        XCTAssertThrowsError(try plan([output]))
+        for change: (inout [Screen]) -> Void in [
+            { $0[0].uuid = "other" }, { $0[0].id = 4 }, { $0[0].mode = output.mode },
+            { $0[0].x = -1800 }, { $0[0].y = 12 }, { $0[0].mirrored = true },
+            { $0[1].uuid = "other" }, { $0[1].active = false }, { $0[1].mode = panel.mode }
+        ] {
+            var changed = planned
+            change(&changed)
+            XCTAssertThrowsError(try plan(changed))
+            XCTAssertFalse(record.canUndo(changed))
+        }
+    }
+
     func testHandshakeCannotExtendItself() throws {
         call(.prepare)
         time += 29
