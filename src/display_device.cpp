@@ -33,6 +33,8 @@
 #endif
 
 #ifdef __APPLE__
+  #include "platform/macos/display_bridge.h"
+
   #include <display_device/macos/display_power.h>
   #include <display_device/macos/mac_api_layer.h>
   #include <display_device/macos/mac_display_device.h>
@@ -701,6 +703,11 @@ namespace display_device {
      * @note This is function does not lock mutex.
      */
     void revert_configuration_unlocked(const revert_option_e option) {
+#ifdef __APPLE__
+      if (display_bridge::enabled()) {
+        return;  // The bridge owns this layout, including startup and shutdown recovery.
+      }
+#endif
       if (!DD_DATA.sm_instance) {
         // Platform is not supported, nothing to do.
         return;
@@ -842,6 +849,11 @@ namespace display_device {
   }
 
   void configure_display(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
+#ifdef __APPLE__
+    if (display_bridge::enabled()) {
+      return;  // Even VerifyOnly can change a physical display's mode.
+    }
+#endif
     const auto result {parse_configuration(video_config, session)};
     if (const auto *parsed_config {std::get_if<SingleDisplayConfiguration>(&result)}; parsed_config) {
       configure_display(*parsed_config);

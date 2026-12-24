@@ -36,6 +36,7 @@ namespace display_bridge {
       std::string retry_generation;
       std::atomic_uint32_t display {};
       size_t owners {};
+      int video_width {}, video_height {};  ///< Negotiated capture size, independent of the HiDPI mode.
     };
 
     /// @brief Outlive the global RTSP server's shutdown callbacks.
@@ -102,7 +103,9 @@ namespace display_bridge {
     /// @brief Exchange a single bounded JSON line, returning zero on any failure.
     uint32_t exchange(NSString *op, NSDictionary *fields = nil) {
       @autoreleasepool {
-        const auto until = clock::now() + std::chrono::milliseconds(fields ? 8000 : 1500);
+        // Restore waits for two WindowServer transitions, each bounded at two seconds.
+        const auto budget = fields ? 8000 : ([op isEqual:@"restore"] ? 5000 : 1500);
+        const auto until = clock::now() + std::chrono::milliseconds(budget);
         const auto &dir = socket_directory();
         const auto path = dir + "/control.sock";
         sockaddr_un address {};
@@ -210,6 +213,7 @@ namespace display_bridge {
     void restore() {
       auto &s = state();
       s.display = 0;
+      s.video_width = s.video_height = 0;
       if (exchange(@"restore")) {
         s.generation.clear();
       } else if (s.retry_generation != s.generation) {
@@ -329,24 +333,27 @@ namespace display_bridge {
             return {};
           }
         }
-        NSString *name = nil;
-        if (!client.empty() && client.size() <= 128) {
-          name = [[[NSString alloc] initWithBytes:client.data() length:client.size() encoding:NSUTF8StringEncoding] autorelease];
-          if (name && [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
-            name = nil;
-          }
-        }
         s.generation = NSUUID.UUID.UUIDString.UTF8String;
-        s.display = exchange(@"prepare", @{@"width": @(width),
-                                           @"height": @(height),
-                                           @"fps": @(fps),
-                                           @"hdr": @(static_cast<BOOL>(hdr)),
-                                           @"client": name ?: @""});
-        if (!s.display) {
-          restore();
-          return {};
+      }
+      NSString *name = nil;
+      if (!client.empty() && client.size() <= 128) {
+        name = [[[NSString alloc] initWithBytes:client.data() length:client.size() encoding:NSUTF8StringEncoding] autorelease];
+        if (name && [name rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) {
+          name = nil;
         }
       }
+      const auto display = exchange(@"prepare", @{@"width": @(width),
+                                                  @"height": @(height),
+                                                  @"fps": @(fps),
+                                                  @"hdr": @(static_cast<BOOL>(hdr)),
+                                                  @"client": name ?: @""});
+      if (!display || (!prepare && display != s.display)) {
+        if (prepare) {
+          restore();
+        }
+        return {};
+      }
+      s.display = display;
       auto claim = std::unique_ptr<lease>(new lease(prepare));
       ++s.owners;
       return claim;
@@ -361,10 +368,16 @@ namespace display_bridge {
     }
   }
 
-  bool lease::confirm() const {
+  bool lease::confirm(int width, int height, int fps, bool hdr) const {
     auto &s = state();
     std::lock_guard lock(s.lock);
-    return s.display && exchange(@"confirm") == s.display;
+    // One NV12 buffer is shared by all encoders. The zero-copy path has no scaler.
+    if (hdr || fps != 60 || width <= 0 || height <= 0 || (!prepared && (width != s.video_width || height != s.video_height)) || !s.display || exchange(@"confirm") != s.display) {
+      return false;
+    }
+    s.video_width = width;
+    s.video_height = height;
+    return true;
   }
 
   uint32_t target() {

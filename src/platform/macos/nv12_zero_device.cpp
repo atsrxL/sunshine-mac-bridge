@@ -59,13 +59,17 @@ namespace platf {
 
     av_frame.reset(frame);
 
-    resolution_fn(this->display, frame->width, frame->height);
+    if (display) {
+      resolution_fn(this->display, frame->width, frame->height);
+    }
 
     return 0;
   }
 
   int nv12_zero_device::init(void *display, pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn) {
-    pixel_format_fn(display, pix_fmt == pix_fmt_e::nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    if (display) {
+      pixel_format_fn(display, pix_fmt == pix_fmt_e::nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+    }
 
     this->display = display;
     this->resolution_fn = std::move(resolution_fn);

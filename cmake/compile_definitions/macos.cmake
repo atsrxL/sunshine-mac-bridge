@@ -49,8 +49,6 @@ set(APPLE_PLIST_FILE "${CMAKE_BINARY_DIR}/Info.plist")
 set(APPLE_ENTITLEMENTS_FILE "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/entitlements.plist")
 configure_file("${APPLE_PLIST_TEMPLATE}" "${APPLE_PLIST_FILE}" @ONLY)
 
-set_source_files_properties("${CMAKE_SOURCE_DIR}/src/platform/macos/sck_video.m" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-
 set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/av_audio.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/av_audio.mm"

@@ -2289,6 +2289,22 @@ namespace input {
     });
   }
 
+#ifdef __APPLE__
+  void bind_primary_display() {
+    // libvirtualhid snapshots CGMainDisplayID in the Runtime, shared by keyboard
+    // and mouse. Keep the context address used by retained streams stable.
+    auto bind = [] {
+      auto &context = platf::virtualhid::get_input_context(platf_input);
+      context = platf::virtualhid::input_context_t {context.runtime->backend_kind()};
+    };
+    if (task_pool.running()) {
+      task_pool.push(bind).get();
+    } else {
+      bind();
+    }
+  }
+#endif
+
   void refresh_virtual_input() {
     dispatch_input_task([]() {
       if (platf_input) {

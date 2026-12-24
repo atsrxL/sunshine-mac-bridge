@@ -69,6 +69,8 @@ private let notify: CGDisplayReconfigurationCallBack = { _, flags, _ in
 private func waitFor(_ reason: String, until deadline: Double, _ attempt: () throws -> Bool) throws {
     var last: Error = Failure(reason)
     while now() < deadline {
+        // The next read covers every change already queued, including events received while idle.
+        while changes.wait(timeout: .now()) == .success && now() < deadline {}
         do { if try attempt() { return }; last = Failure(reason) }
         catch { last = error }
         // Changes wake immediately. ColorSync and active-list transitions
@@ -238,7 +240,10 @@ public final class DisplayManager: OutputDriver {
         guard let record = journal else { return }
         let current = try Screen.read()
         let ours = record.virtualUUID
-        let others = current.filter { $0.uuid != ours && $0.id != owned?.displayID }
+        // Early attach failure can precede UUID discovery. Only a live owner
+        // can supply the transient display ID, never a journal from another run.
+        let ownedID = owned?.displayID
+        let others = current.filter { $0.uuid != ours && $0.id != ownedID }
         guard others.contains(where: { $0.active && $0.online }) else { throw Failure("no_recovery_output") }
 
         let exact = record.canUndo(current)
@@ -257,7 +262,8 @@ public final class DisplayManager: OutputDriver {
         owned = nil
         try waitFor("release_pending", until: now() + 2) {
             let screens = try Screen.read()
-            return !screens.contains(where: { $0.uuid == ours }) && screens.contains(where: { $0.active && $0.main })
+            return !screens.contains(where: { ours != nil ? $0.uuid == ours : $0.id == ownedID }) &&
+                screens.contains(where: { $0.active && $0.main })
         }
         let after = try Screen.read()
         if exact && after != record.original { throw Failure("unexpected_restored_layout") }

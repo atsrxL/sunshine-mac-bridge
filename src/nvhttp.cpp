@@ -61,10 +61,16 @@ namespace nvhttp {
     return mutex;
   }
 
+}  // namespace nvhttp
+
+namespace SimpleWeb {
+  using nvhttp::SunshineHTTPS;
+
   /**
    * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
    */
-  class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
+  template<>
+  class Server<SunshineHTTPS>: public ServerBase<SunshineHTTPS> {
   public:
     /**
      * @brief Initialize the HTTPS server with Sunshine's certificate and key files.
@@ -72,7 +78,7 @@ namespace nvhttp {
      * @param certification_file Path to the server certificate file.
      * @param private_key_file Path to the matching private key file.
      */
-    SunshineHTTPSServer(const std::string &certification_file, const std::string &private_key_file):
+    Server(const std::string &certification_file, const std::string &private_key_file):
         ServerBase<SunshineHTTPS>::ServerBase(443),
         context(boost::asio::ssl::context::tls_server) {
       // Disabling TLS 1.0 and 1.1 (see RFC 8996)
@@ -82,7 +88,37 @@ namespace nvhttp {
       context.use_private_key_file(private_key_file, boost::asio::ssl::context::pem);
     }
 
-    std::function<int(SSL *)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
+    /**
+     * @brief Get the verified socket retained by this response's HTTP session.
+     * @param response Current response, which keeps its connection alive.
+     * @return Connection that supplied the request, including on HTTP keep-alive.
+     */
+    static const SunshineHTTPS &client(const Response &response) {
+      return *response.session->connection->socket;
+    }
+
+#ifdef SUNSHINE_TESTS
+    /// @brief Model two verified TLS connections and a fresh HTTP request on the first.
+    static bool check_connection_identity() {
+      boost::asio::io_context io;
+      boost::asio::ssl::context tls(boost::asio::ssl::context::tls_server);
+      auto make_peer = [&](const char *name) {
+        auto peer = std::make_shared<Connection>(nullptr, io, tls);
+        peer->socket->client_name = name;
+        peer->socket->client_cert = std::string(name) + "-certificate";
+        return peer;
+      };
+      auto first = make_peer("first");
+      Response launch(std::make_shared<Session>(1024, first), 0);
+      auto other = make_peer("other");
+      Response join(std::make_shared<Session>(1024, other), 0);
+      Response resume(std::make_shared<Session>(1024, first), 0);
+      return client(launch).client_name == "first" && client(join).client_cert == "other-certificate" &&
+             &client(resume) == &client(launch);
+    }
+#endif
+
+    std::function<int(SunshineHTTPS &)> verify;  ///< Callback that validates a client's TLS certificate after handshake.
     std::function<void(std::shared_ptr<Response>, std::shared_ptr<Request>)> on_verify_failed;  ///< Handler used to return the pairing challenge when client verification fails.
 
   protected:
@@ -133,7 +169,7 @@ namespace nvhttp {
               return;
             }
             if (!ec) {
-              if (verify && !verify(session->connection->socket->native_handle())) {
+              if (verify && !verify(*session->connection->socket)) {
                 this->write(session, on_verify_failed);
               } else {
                 this->read(session);
@@ -149,10 +185,13 @@ namespace nvhttp {
     }
   };
 
+}  // namespace SimpleWeb
+
+namespace nvhttp {
   /**
    * @brief HTTPS server type used for GameStream endpoints requiring TLS.
    */
-  using https_server_t = SunshineHTTPSServer;
+  using https_server_t = SimpleWeb::Server<SunshineHTTPS>;
   /**
    * @brief Plain HTTP server type used for GameStream endpoints without TLS.
    */
@@ -198,10 +237,6 @@ namespace nvhttp {
 
   client_t client_root;  ///< In-memory representation of the paired-client database.
   std::atomic<uint32_t> session_id_counter;  ///< Monotonic counter used to allocate GameStream session IDs.
-
-  // Set by TLS verify callback, read by launch/resume handler (single-threaded HTTPS server)
-  std::string last_verified_client_cert;  ///< Last client certificate accepted by the TLS verify callback.  // NOSONAR(cpp:S5421): intentionally mutable global
-  std::string last_verified_client_name;  ///< Friendly name of last client certificate accepted by the TLS verify callback. // NOSONAR(cpp:S5421): intentionally mutable global
 
   /**
    * @brief Case-insensitive map used for HTTP headers and query parameters.
@@ -464,10 +499,11 @@ namespace nvhttp {
    * @brief Create launch session.
    *
    * @param host_audio Host audio.
+   * @param client Verified TLS connection for the request.
    * @param args Arguments forwarded to the callable or parser.
    * @return Constructed launch session object.
    */
-  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const args_t &args) {
+  std::shared_ptr<rtsp_stream::launch_session_t> make_launch_session(bool host_audio, const SunshineHTTPS &client, const args_t &args) {
     auto launch_session = std::make_shared<rtsp_stream::launch_session_t>();
 
     launch_session->id = ++session_id_counter;
@@ -531,8 +567,8 @@ namespace nvhttp {
       launch_session->rtsp_iv_counter = 0;
     }
     launch_session->rtsp_url_scheme = launch_session->rtsp_cipher ? "rtspenc://"s : "rtsp://"s;
-    launch_session->client_cert = last_verified_client_cert;
-    launch_session->client_name = last_verified_client_name;
+    launch_session->client_cert = client.client_cert;
+    launch_session->client_name = client.client_name;
 
     // Generate the unique identifiers for this connection that we will send later during RTSP handshake
     unsigned char raw_payload[8];
@@ -1344,6 +1380,11 @@ namespace nvhttp {
 
 #ifdef __APPLE__
   /// @brief Reserve the generation before any encoder probe or application launch.
+  /// @param session Launch or resume session being admitted.
+  /// @param tree HTTP response being assembled.
+  /// @param result_key XML field reporting success.
+  /// @param request Request carrying the verified client endpoint.
+  /// @return Whether the application or encoder probe can proceed.
   bool prepare_bridge(rtsp_stream::launch_session_t &session, pt::ptree &tree, const char *result_key, const req_https_t &request) {
     if (!display_bridge::enabled()) {
       return true;
@@ -1428,7 +1469,7 @@ namespace nvhttp {
     }
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
-    auto launch_session = make_launch_session(host_audio, args);
+    auto launch_session = make_launch_session(host_audio, https_server_t::client(*response), args);
     bool no_active_sessions = rtsp_stream::session_count() == 0;
 #ifdef __APPLE__
     if (display_bridge::enabled() && appid > 0 && std::ranges::none_of(proc::proc.get_apps(), [&](const auto &app) {
@@ -1561,7 +1602,7 @@ namespace nvhttp {
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
-    const auto launch_session = make_launch_session(host_audio, args);
+    const auto launch_session = make_launch_session(host_audio, https_server_t::client(*response), args);
 #ifdef __APPLE__
     if (!prepare_bridge(*launch_session, tree, "root.resume", request)) {
       return;
@@ -1704,7 +1745,8 @@ namespace nvhttp {
     http_server_t http_server;
 
     // Verify certificates after establishing connection
-    https_server.verify = [](SSL *ssl) {
+    https_server.verify = [](SunshineHTTPS &client) {
+      auto *ssl = client.native_handle();
       crypto::x509_t x509 {
 #if OPENSSL_VERSION_MAJOR >= 3
         SSL_get1_peer_certificate(ssl)
@@ -1743,8 +1785,8 @@ namespace nvhttp {
         return verified;
       }
 
-      last_verified_client_cert = pem;
-      last_verified_client_name = client_name;
+      client.client_cert = std::move(pem);
+      client.client_name = std::move(client_name);
       verified = 1;
 
       return verified;
@@ -1888,6 +1930,10 @@ namespace nvhttp {
 
 #ifdef SUNSHINE_TESTS
   namespace test_support {
+    bool check_connection_identity() {
+      return https_server_t::check_connection_identity();
+    }
+
     void pair_http(
       std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
       std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request

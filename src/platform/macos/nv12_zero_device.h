@@ -41,7 +41,7 @@ namespace platf {
     /**
      * @brief Initialize zero-copy NV12 encoding for an AVFoundation display.
      *
-     * @param display Display object or identifier associated with the operation.
+     * @param display Mutable AVFoundation capture, or null for a preconfigured ScreenCaptureKit stream.
      * @param pix_fmt Sunshine pixel format to convert or allocate for.
      * @param resolution_fn Callback used to resize the AVFoundation capture output.
      * @param pixel_format_fn Pixel format.

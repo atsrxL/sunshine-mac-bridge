@@ -282,6 +282,19 @@ TEST_F(InputGamepadSessionTest, ReusesGamepadsAcrossPauseAndDestroysThemOnTermin
   EXPECT_NE(replacement, resumed);
 }
 
+#ifdef __APPLE__
+TEST_F(InputGamepadSessionTest, RebindsTheSharedRuntimeBeforeResumingOnANewPrimaryDisplay) {
+  auto previous = context().runtime.get();
+  auto first = input::alloc(std::make_shared<safe::mail_raw_t>(), "screen-change");
+  input::bind_primary_display();
+  ASSERT_NE(context().runtime.get(), previous);
+  EXPECT_EQ(context().runtime->backend_kind(), lvh::BackendKind::fake);
+  EXPECT_NE(context().mouse, nullptr);
+  EXPECT_NE(context().keyboard, nullptr);
+  EXPECT_EQ(input::alloc(std::make_shared<safe::mail_raw_t>(), "screen-change"), first);
+}
+#endif
+
 TEST_F(InputGamepadSessionTest, RefreshesSharedVirtualInputAfterLicenseStateChanges) {
   ASSERT_NE(context().keyboard, nullptr);
   ASSERT_NE(context().mouse, nullptr);

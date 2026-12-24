@@ -18,9 +18,20 @@ final class Guardian {
         process.standardInput = life
         process.standardOutput = ready
         try process.run()
+        var started = false
+        defer {
+            if !started { try? life.fileHandleForWriting.close() }
+        }
         var f = pollfd(fd: ready.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
-        guard poll(&f, 1, 2500) == 1, try ready.fileHandleForReading.read(upToCount: 1) == Data([1])
+        let deadline = ProcessInfo.processInfo.systemUptime + 2.5
+        var result: Int32
+        repeat {
+            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            result = poll(&f, 1, Int32(remaining * 1000))
+        } while result < 0 && errno == EINTR && ProcessInfo.processInfo.systemUptime < deadline
+        guard result == 1, try ready.fileHandleForReading.read(upToCount: 1) == Data([1])
         else { throw NSError(domain: "guardian_not_ready", code: 1) }
+        started = true
     }
     func finish() {
         if process.isRunning {

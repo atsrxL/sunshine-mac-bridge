@@ -59,6 +59,10 @@ private:
   bool original_fresh_state;  ///< Fresh-state flag restored after each test.
 };
 
+TEST_F(ClientAuthorizationTest, InterleavedRequestsKeepTheirVerifiedConnection) {
+  EXPECT_TRUE(nvhttp::test_support::check_connection_identity());
+}
+
 TEST_F(ClientAuthorizationTest, CanonicalIdentityFailsClosedAndTracksEnableState) {
   const auto paired_credentials = test_utils::certificates::generate_ca_credentials();
   const auto crlf_certificate = test_utils::certificates::to_crlf_pem(paired_credentials.x509);

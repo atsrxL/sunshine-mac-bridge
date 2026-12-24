@@ -55,6 +55,25 @@ final class LeaseTests: XCTestCase {
         XCTAssertEqual(driver.allocations, 2)
     }
 
+    func testJoiningClientCannotReleaseAnExistingStream() throws {
+        XCTAssertEqual(call(.prepare).display, 1)
+        XCTAssertEqual(call(.confirm).display, 1)
+        driver.healthy = false
+        XCTAssertEqual(call(.confirm).error, "display_changed")
+        XCTAssertEqual(session.state, "streaming")
+        XCTAssertEqual(driver.restores, 0)
+        XCTAssertTrue(call(.restore).ok)
+        XCTAssertEqual(driver.restores, 1)
+    }
+
+    func testFirstConfirmationFailureReleasesTheDisplay() {
+        XCTAssertEqual(call(.prepare).display, 1)
+        driver.healthy = false
+        XCTAssertEqual(call(.confirm).error, "display_changed")
+        XCTAssertEqual(session.state, "idle")
+        XCTAssertEqual(driver.restores, 1)
+    }
+
     func testRememberedLayoutMustMatchExactly() throws {
         let panel = Screen(uuid: "a", id: 3, x: 0, y: 0,
             mode: Mode(w: 1920, h: 1080, pixelsW: 1920, pixelsH: 1080, refresh: 50, number: 48),
@@ -87,15 +106,13 @@ final class LeaseTests: XCTestCase {
         }
     }
 
-    func testHandshakeCannotExtendItself() throws {
-        call(.prepare)
-        time += 29
-        call(.prepare)
-        time += 2
+    func testLongApplicationSetupDoesNotExpireTheDisplay() throws {
+        XCTAssertEqual(call(.prepare).display, 1)
+        time += 31
         try session.reap()
-        XCTAssertEqual(session.state, "idle")
-        XCTAssertEqual(call(.confirm).error, "stale_session")
-        XCTAssertEqual(driver.restores, 1)
+        XCTAssertEqual(call(.confirm).display, 1)
+        XCTAssertEqual(driver.restores, 0)
+        XCTAssertTrue(call(.restore).ok)
     }
 
     func testProcessDeathAndTimeouts() throws {
@@ -113,6 +130,18 @@ final class LeaseTests: XCTestCase {
         let old = Request(op: .prepare, session: "too_old")
         XCTAssertEqual(session.handle(old, owner: 10, received: 0).error, "expired")
         XCTAssertEqual(driver.allocations, 1)
+    }
+
+    func testPendingRestoreIsNotAcknowledgedUntilItSucceeds() {
+        XCTAssertEqual(call(.prepare).display, 1)
+        driver.failRestore = true
+        XCTAssertFalse(call(.restore).ok)
+        XCTAssertFalse(call(.restore).ok)
+        XCTAssertEqual(session.state, "restore_pending")
+        driver.failRestore = false
+        XCTAssertTrue(call(.restore).ok)
+        XCTAssertEqual(session.state, "idle")
+        XCTAssertEqual(driver.restores, 3)
     }
 
     func testRollbackAndRecoveryInterlock() throws {
@@ -182,6 +211,21 @@ final class LeaseTests: XCTestCase {
         XCTAssertEqual(try p.resolve(r).width, 3040)
         r.client = "bad\nname"
         XCTAssertThrowsError(try p.resolve(r))
+    }
+
+    func testJoiningClientMustPassPolicyWithoutChangingTheSharedMode() {
+        XCTAssertEqual(call(.prepare).display, 1)
+        XCTAssertEqual(call(.confirm).display, 1)
+        var join = Request(op: .prepare, session: "generation-1", width: 1920, height: 1080, fps: 120)
+        XCTAssertEqual(session.handle(join, owner: 10, received: time).error, "only_60hz_supported")
+        join.fps = 60
+        join.hdr = true
+        XCTAssertEqual(session.handle(join, owner: 10, received: time).error, "only_sdr_supported")
+        join.hdr = false
+        XCTAssertEqual(session.handle(join, owner: 10, received: time).display, 1)
+        XCTAssertEqual(session.lease?.target, Target())
+        XCTAssertEqual(driver.allocations, 1)
+        XCTAssertEqual(driver.restores, 0)
     }
 
     func testOnlyHostCanManageLeases() {

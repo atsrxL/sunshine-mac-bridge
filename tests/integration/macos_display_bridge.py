@@ -53,10 +53,10 @@ int main(int argc, char **argv) {
   }
   assert(a && a->prepared && target() == 73);
   if (kind == "confirm-fails") {
-    assert(!a->confirm());
+    assert(!a->confirm(3040, 1904, 60, false));
     return 0;
   }
-  assert(a->confirm());
+  assert(a->confirm(3040, 1904, 60, false));
   if (kind == "retry") {
     a.reset();
     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -65,12 +65,15 @@ int main(int argc, char **argv) {
   }
   auto b = lease::acquire(1920, 1080, 60, false, "");
   assert(b && !b->prepared);
+  assert(!b->confirm(1920, 1080, 60, false));
+  assert(!b->confirm(3040, 1904, 120, false));
+  assert(!b->confirm(3040, 1904, 60, true));
   a.reset();
-  assert(target() == 73 && b->confirm());
+  assert(target() == 73 && b->confirm(3040, 1904, 60, false));
   b.reset();
   assert(!target());
   auto c = lease::acquire(0, 0, 0, false, "");
-  assert(c && c->prepared && c->confirm());
+  assert(c && c->prepared && c->confirm(1920, 1080, 60, false));
 }
 """
 
@@ -101,7 +104,9 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                     for k in ["id", "session"]:
                         assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", r[k])
                     if op == "prepare":
-                        if generations:
+                        if generations and r["session"] == generations[-1]:
+                            assert (r["width"], r["height"], r["fps"]) == (1920, 1080, 60)
+                        elif generations:
                             assert r["session"] != generations[-1] and r["width"] == r["height"] == r["fps"] == 0
                         else:
                             assert (r["width"], r["height"], r["fps"]) == (3040, 1904, 60000)
@@ -155,7 +160,7 @@ def main():
                         "-I", source, source / "display_bridge.mm", driver,
                         "-framework", "AppKit", "-o", exe], check=True)
         try:
-            steps = [("prepare", "limit"), ("confirm", None), ("confirm", None),
+            steps = [("prepare", "limit"), ("confirm", None), ("prepare", None), ("confirm", None),
                      ("restore", None), ("prepare", None), ("confirm", None), ("restore", None)]
             run(work, exe, "ok", steps, "平板", "平板")
             run(work, exe, "ok", steps, "é" * 64, "é" * 64)

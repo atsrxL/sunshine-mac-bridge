@@ -100,8 +100,7 @@ struct Lease: Equatable {
     var pid: pid_t
     var target: Target
     var display: UInt32
-    var expires: Double?
-    var confirmed: Bool { expires == nil }
+    var confirmed = false
     func matches(_ r: Request, _ owner: pid_t) -> Bool { session == r.session && pid == owner }
 }
 
@@ -148,7 +147,7 @@ final class Session {
 
     func reap() throws {
         if needsRestore { try end() }
-        if let owned = lease, !alive(owned.pid) || (owned.expires ?? .infinity) <= clock() {
+        if let owned = lease, !alive(owned.pid) {
             try end()
         }
     }
@@ -164,8 +163,9 @@ final class Session {
                 let target = try preferences.resolve(r)
                 guard !retired.contains(r.session) else { throw Failure("stale_session") }
                 if let active = lease {
-                    guard active.matches(r, owner), active.target == target else { throw Failure("busy") }
-                    guard driver.check(active.display, target) else { throw Failure("display_changed") }
+                    // A joining client uses the first stream's display, even with its own override.
+                    guard active.matches(r, owner), active.confirmed || active.target == target else { throw Failure("busy") }
+                    guard driver.check(active.display, active.target) else { throw Failure("display_changed") }
                 } else {
                     let deadline = received + 6.8
                     guard clock() < deadline, alive(owner) else { throw Failure("expired") }
@@ -173,8 +173,9 @@ final class Session {
                         let display = try driver.prepare(target, deadline: deadline)
                         guard display > 0, clock() < deadline, alive(owner), driver.check(display, target)
                         else { throw Failure("verification_failed") }
-                        lease = Lease(session: r.session, pid: owner, target: target,
-                                      display: display, expires: clock() + 30)
+                        // Once delivered, the host's RAII claim covers application setup.
+                        // The RTSP timer starts only when the client can connect.
+                        lease = Lease(session: r.session, pid: owner, target: target, display: display)
                     } catch {
                         try end()
                         throw error
@@ -184,13 +185,14 @@ final class Session {
             case .confirm:
                 guard let current = lease, current.matches(r, owner) else { throw Failure("stale_session") }
                 guard driver.check(current.display, current.target) else {
-                    try end()
+                    // Reject a joining client without tearing down the active stream.
+                    if !current.confirmed { try end() }
                     throw Failure("display_changed")
                 }
-                lease?.expires = nil
+                lease?.confirmed = true
                 reply.display = current.display
             case .restore:
-                if lease?.matches(r, owner) == true { try end() }
+                if needsRestore || lease?.matches(r, owner) == true { try end() }
             case .recover:
                 try end()
             case .pause, .unpause:

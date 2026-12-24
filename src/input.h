@@ -75,6 +75,14 @@ namespace input {
    */
   void refresh_virtual_input();
 
+#ifdef __APPLE__
+  /**
+   * @brief Recreate the macOS input backend once after a new virtual display becomes primary.
+   * @note Called by RTSP admission before allocating or resuming the first input session.
+   */
+  void bind_primary_display();
+#endif
+
   /**
    * @brief Allocate and initialize platform input state for a stream.
    *

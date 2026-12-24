@@ -2273,6 +2273,11 @@ namespace stream {
      * @brief Start the audio, video, and control workers for a streaming session.
      */
     int start(session_t &session, const std::string &addr_string) {
+#ifdef __APPLE__
+      if (session.bridge && session.bridge->prepared) {
+        input::bind_primary_display();
+      }
+#endif
       session.input = input::alloc(session.mail, session.input_session_id);
 
       session.broadcast_ref = broadcast.ref();

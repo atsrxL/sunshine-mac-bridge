@@ -51,6 +51,8 @@ namespace platf {
     }
 
     /// @brief Reject disconnected and mirrored outputs before accepting their frames.
+    /// @param id Requested display identifier.
+    /// @return Whether the current, active output is the bridge target.
     bool bridge_display_ready(CGDirectDisplayID id) {
       // CGDirectDisplayID can be reused after hot-unplug. Match the bridge descriptor too.
       return id && id == display_bridge::target() && CGDisplayIsOnline(id) && CGDisplayIsActive(id) &&
@@ -78,6 +80,8 @@ namespace platf {
     }
 
     /// @brief Run the selected source to completion without exposing caller state to late SCK completions.
+    /// @param frame Consumer of samples or idle notifications.
+    /// @return Whether the consumer requested normal completion.
     bool read_frames(FrameCallbackBlock frame) {
       if (bridged) {
         return [(SDBScreenVideo *) av_capture readFrames:frame
@@ -174,7 +178,8 @@ namespace platf {
       } else if (pix_fmt == pix_fmt_e::nv12 || pix_fmt == pix_fmt_e::p010) {
         auto device = std::make_unique<nv12_zero_device>();
 
-        device->init(static_cast<void *>(av_capture), pix_fmt, setResolution, setPixelFormat);
+        // ScreenCaptureKit's shared configuration is final before publication.
+        device->init(bridged ? nullptr : static_cast<void *>(av_capture), pix_fmt, setResolution, setPixelFormat);
 
         return device;
       } else {

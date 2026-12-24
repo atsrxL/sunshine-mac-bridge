@@ -101,6 +101,9 @@ namespace nvhttp {
         SimpleWeb::HTTPS(io_context, ctx) {
     }
 
+    std::string client_cert;  ///< Verified PEM for this connection, shared by its keep-alive requests.
+    std::string client_name;  ///< Paired name for the same verified certificate.
+
     virtual ~SunshineHTTPS() {
       // Gracefully shutdown the TLS connection
       SimpleWeb::error_code ec;
@@ -367,6 +370,9 @@ namespace nvhttp {
    * @brief Test-only accessors for paired-client authorization state.
    */
   namespace test_support {
+    /// @brief Exercise interleaved and keep-alive response ownership without opening any sockets.
+    bool check_connection_identity();
+
     /**
      * @brief Dispatch a plain-HTTP pairing request through the production handler.
      *

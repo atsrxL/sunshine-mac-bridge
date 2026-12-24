@@ -178,7 +178,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { NotificationCenter.default.removeObserver(observe) }
             NSApp.activate(ignoringOtherApps: true)
             let result = dialog.runModal()
-            if result == .alertSecondButtonReturn { return }
+            guard result == .alertFirstButtonReturn || result == .alertThirdButtonReturn else { return }
             let target = Target(width: width.integerValue, height: height.integerValue)
             try service?.update(client: name.stringValue, target: result == .alertFirstButtonReturn ? target : nil)
         } catch { show("无法保存客户端设置", "\(error)") }

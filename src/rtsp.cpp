@@ -1379,7 +1379,10 @@ namespace rtsp_stream {
     std::unique_lock pending_lock(server->pending_mutex, std::defer_lock);
     if (admission.owns_lock()) {
       pending_lock.lock();
-      if (!session.bridge || !session.bridge->confirm()) {
+      auto &monitor = config.monitor;
+      // ScreenCaptureKit supplies SDR BT.709 NV12 in video range without a conversion step.
+      monitor.encoderCscMode = 2;
+      if (!session.bridge || !session.bridge->confirm(monitor.width, monitor.height, monitor.framerate, monitor.dynamicRange != 0)) {
         respond(sock, session, &option, 503, "Display bridge session unavailable", req->sequenceNumber, {});
         return;
       }

@@ -132,6 +132,12 @@ else()
     set(TEST_DIR "${CMAKE_SOURCE_DIR}/tests")
 endif()
 
+if(APPLE)
+    set_source_files_properties("${CMAKE_SOURCE_DIR}/src/platform/macos/sck_video.m"
+            DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"
+            PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
+
 # src/upnp
 set_source_files_properties("${CMAKE_SOURCE_DIR}/src/upnp.cpp"
         DIRECTORY "${CMAKE_SOURCE_DIR}" "${TEST_DIR}"
