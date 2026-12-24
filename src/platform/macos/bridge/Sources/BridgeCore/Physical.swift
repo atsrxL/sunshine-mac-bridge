@@ -89,6 +89,11 @@ struct PhysicalIO {
 }
 
 extension Journal {
+    static var loginSession: String? {
+        let info = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return info?["CGSSessionUniqueSessionUUID"] as? String
+    }
+
     /// Soft-disconnect the single recorded physical display for the current session
     /// after verifying the live two-display layout exactly matches `ownedLayout`.
     func disconnectPhysical() throws {
@@ -151,7 +156,8 @@ extension Journal {
                 candidates.append(id)
             }
         }
-        for id in io.onlineDisplayIDs() { appendCandidate(id) }
+        let online = io.onlineDisplayIDs()
+        for id in online { appendCandidate(id) }
         if let resolved = io.displayIDForUUID(target.uuid) { appendCandidate(resolved) }
         appendCandidate(target.id)
 
@@ -160,7 +166,16 @@ extension Journal {
             return io.uuidForDisplayID(id) == target.uuid
         }
         guard matches.count <= 1 else { throw Failure("ambiguous_display") }
-        guard let displayID = matches.first else { throw Failure("physical_display_missing") }
+        guard let displayID = matches.first else {
+            // A soft-disabled HDMI output can disappear from both UUID maps.
+            // Enable only the now-unassigned ID from this login. The caller
+            // verifies the original UUID before releasing the virtual screen.
+            guard let disconnectSession, disconnectSession == Self.loginSession,
+                  !online.contains(target.id), io.uuidForDisplayID(target.id).isEmpty
+            else { throw Failure("physical_display_missing") }
+            try io.setEnabled(target.id, true)
+            return
+        }
 
         if io.isOnline(displayID) && io.isActive(displayID) {
             return

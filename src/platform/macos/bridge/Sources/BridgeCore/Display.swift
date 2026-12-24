@@ -107,12 +107,12 @@ private func selectMode(_ id: UInt32, _ target: Target) throws {
 
 struct Journal: Codable {
     let original: [Screen]
-    var restorePhysical: Bool?
+    var disconnectSession: String?
     var virtualUUID: String?
     var ownedLayout: [Screen]?
     // Before UUID discovery, keep the ID across release timeouts in this process only.
     var attachingID: UInt32?
-    private enum CodingKeys: String, CodingKey { case original, virtualUUID, ownedLayout, restorePhysical }
+    private enum CodingKeys: String, CodingKey { case original, virtualUUID, ownedLayout, disconnectSession }
 
     func owns(_ screen: Screen) -> Bool {
         if let virtualUUID { return screen.uuid == virtualUUID }
@@ -153,18 +153,18 @@ public final class DisplayManager: OutputDriver {
     private var owned: SDBOutput?
     private var journal: Journal?
     var pulse: () -> Bool = { false }
-    var requiresRescue: Bool { journal?.restorePhysical == true }
+    var requiresRescue: Bool { journal?.disconnectSession != nil }
 
     /// The independent watcher may enable the saved output, never remove
     /// the host's virtual display or take ownership of its journal.
     public static func rescuePhysical(directory: URL) throws {
         let file = directory.appendingPathComponent("layout.json")
         let record = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
-        if record.restorePhysical == true { try record.reconnectPhysical() }
+        if record.disconnectSession != nil { try record.reconnectPhysical() }
     }
 
     private func reconnect(_ record: Journal) throws {
-        guard record.restorePhysical == true, let panel = record.original.first else { return }
+        guard record.disconnectSession != nil, let panel = record.original.first else { return }
         // WindowServer can briefly lose the UUID mapping while the output goes offline.
         var submitted = false
         try waitFor("physical_reconnect", until: now() + 2) {
@@ -178,8 +178,8 @@ public final class DisplayManager: OutputDriver {
 
     private func disconnect(_ record: inout Journal, until deadline: Double) throws {
         lastEvent = "无法断开，已保留物理屏"
-        guard pulse(), let virtual = record.ownedLayout?.first(where: record.owns) else { return }
-        record.restorePhysical = true
+        guard pulse(), let session = Journal.loginSession, let virtual = record.ownedLayout?.first(where: record.owns) else { return }
+        record.disconnectSession = session
         try save(record)
         do {
             try record.disconnectPhysical()
@@ -189,7 +189,7 @@ public final class DisplayManager: OutputDriver {
             lastEvent = "物理屏已断开"
         } catch {
             try reconnect(record)
-            record.restorePhysical = nil
+            record.disconnectSession = nil
             try save(record)
         }
     }
@@ -277,12 +277,27 @@ public final class DisplayManager: OutputDriver {
         return id
     }
 
+    /// Another display manager may bring the panel back after a successful
+    /// commit. Accept only the exact dual-screen layout we already verified.
+    @discardableResult
+    func observeReconnect(_ current: [Screen]? = nil) -> Bool {
+        guard requiresRescue, var record = journal, let panel = record.original.first,
+              CGDisplayIsActive(panel.id) != 0,
+              let layout = current ?? (try? Screen.read()), record.canUndo(layout) else { return false }
+        record.disconnectSession = nil
+        do { try save(record) } catch { return false }
+        lastEvent = "物理屏已被重新启用，保留在左侧"
+        return true
+    }
+
     func check(_ id: UInt32, _ target: Target) -> Bool {
         guard owned?.displayID == id, let layout = try? Screen.read(),
               let screen = layout.first(where: { $0.id == id }), screen.uuid == journal?.virtualUUID,
               screen.usable, screen.mode.matches(target), SDBProfile(id) == srgb
         else { return false }
-        if requiresRescue { return screen.main && layout == [screen] }
+        if requiresRescue {
+            return screen.main && (layout == [screen] || observeReconnect(layout))
+        }
         return screen.main && layout == journal?.ownedLayout &&
             layout.allSatisfy { $0.id == id || ($0.usable && $0.right <= 0) }
     }

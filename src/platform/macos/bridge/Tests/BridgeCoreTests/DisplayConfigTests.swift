@@ -286,6 +286,14 @@ final class DisplayConfigTests: XCTestCase {
         // Legacy Target JSON without hiDPI defaults to hiDPI = true.
         let legacyTarget = try JSONDecoder().decode(Target.self, from: Data(#"{"width":1920,"height":1080,"hz":60}"#.utf8))
         XCTAssertEqual(legacyTarget, Target(width: 1920, height: 1080, hz: 60, hiDPI: true))
+
+        // Service starts cleanly from legacy v1 settings.json and serves migrated config via GET.
+        try Data(legacyJSON.utf8).write(to: dir.appendingPathComponent("settings.json"))
+        let server = try Service(paths: paths, driver: ConfigFakeDriver())
+        try server.start()
+        defer { try? server.stop() }
+        let liveMigrated = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(nil, service: server, paths: paths))
+        XCTAssertEqual(liveMigrated, decoded)
     }
 
     func testCStringAPIContractPersistenceAndLiveServiceSync() throws {
@@ -293,71 +301,63 @@ final class DisplayConfigTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let driver = ConfigFakeDriver()
 
-        do {
-            let server = try Service(paths: paths, driver: driver)
-            try server.start()
-            defer { try? server.stop() }
+        let server = try Service(paths: paths, driver: driver)
+        try server.start()
+        defer { try? server.stop() }
 
-            // Initial GET returns defaults.
-            let initial = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(nil, service: server, paths: paths))
-            XCTAssertEqual(initial, DisplayConfig())
+        // Initial GET returns defaults.
+        let initial = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(nil, service: server, paths: paths))
+        XCTAssertEqual(initial, DisplayConfig())
 
-            // Full POST replaces all fields and sorts clients deterministically.
-            let payload = """
-            {"enabled":true,"disconnectPhysical":true,"width":2560,"height":1440,"fps":120,"hiDPI":false,"clients":[{"name":"zeta","width":1920,"height":1080},{"name":"abc","width":3040,"height":1904}]}
-            """
-            let postData = try callCString(payload, service: server, paths: paths)
-            let updated = try JSONDecoder().decode(DisplayConfig.self, from: postData)
-            XCTAssertEqual(updated, DisplayConfig(
-                enabled: true,
-                disconnectPhysical: true,
-                width: 2560,
-                height: 1440,
-                fps: 120,
-                hiDPI: false,
-                clients: [
-                    DisplayClientConfig(name: "abc", width: 3040, height: 1904),
-                    DisplayClientConfig(name: "zeta", width: 1920, height: 1080),
-                ]
-            ))
+        // Full POST replaces all fields and sorts clients deterministically.
+        let payload = """
+        {"enabled":true,"disconnectPhysical":true,"width":2560,"height":1440,"fps":120,"hiDPI":false,"clients":[{"name":"zeta","width":1920,"height":1080},{"name":"abc","width":3040,"height":1904}]}
+        """
+        let postData = try callCString(payload, service: server, paths: paths)
+        let updated = try JSONDecoder().decode(DisplayConfig.self, from: postData)
+        XCTAssertEqual(updated, DisplayConfig(
+            enabled: true,
+            disconnectPhysical: true,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            hiDPI: false,
+            clients: [
+                DisplayClientConfig(name: "abc", width: 3040, height: 1904),
+                DisplayClientConfig(name: "zeta", width: 1920, height: 1080),
+            ]
+        ))
 
-            // Live stream immediately uses updated preferences (client override, 120Hz, 1x, disconnectPhysical).
-            let prep = Request(op: .prepare, session: "live-1", width: 1920, height: 1080, fps: 120, client: "abc")
-            XCTAssertEqual(try paths.exchange(prep).display, 1)
-            XCTAssertEqual(driver.lastTarget, Target(width: 3040, height: 1904, hz: 120, hiDPI: false))
-            XCTAssertEqual(driver.lastDisconnectPhysical, true)
-            XCTAssertTrue(try paths.exchange(Request(op: .confirm, session: "live-1", fps: 120)).ok)
+        // Live stream immediately uses updated preferences (client override, 120Hz, 1x, disconnectPhysical).
+        let prep = Request(op: .prepare, session: "live-1", width: 1920, height: 1080, fps: 120, client: "abc")
+        XCTAssertEqual(try paths.exchange(prep).display, 1)
+        XCTAssertEqual(driver.lastTarget, Target(width: 3040, height: 1904, hz: 120, hiDPI: false))
+        XCTAssertEqual(driver.lastDisconnectPhysical, true)
+        XCTAssertTrue(try paths.exchange(Request(op: .confirm, session: "live-1", fps: 120)).ok)
 
-            // Disabling via POST (enabled=false -> paused=true) pauses new streams while keeping restore active.
-            let disablePayload = """
-            {"enabled":false,"disconnectPhysical":true,"width":2560,"height":1440,"fps":120,"hiDPI":false,"clients":[{"name":"abc","width":3040,"height":1904}]}
-            """
-            let disabled = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(disablePayload, service: server, paths: paths))
-            XCTAssertFalse(disabled.enabled)
+        // Disabling via POST (enabled=false -> paused=true) pauses new streams while keeping restore active.
+        let disablePayload = """
+        {"enabled":false,"disconnectPhysical":true,"width":2560,"height":1440,"fps":120,"hiDPI":false,"clients":[{"name":"abc","width":3040,"height":1904}]}
+        """
+        let disabled = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(disablePayload, service: server, paths: paths))
+        XCTAssertFalse(disabled.enabled)
 
-            let blockedJoin = try paths.exchange(Request(op: .prepare, session: "live-1", width: 1920, height: 1080, fps: 60))
-            XCTAssertFalse(blockedJoin.ok)
-            XCTAssertEqual(blockedJoin.error, "paused")
+        let blockedJoin = try paths.exchange(Request(op: .prepare, session: "live-1", width: 1920, height: 1080, fps: 60))
+        XCTAssertFalse(blockedJoin.ok)
+        XCTAssertEqual(blockedJoin.error, "paused")
 
-            // Restore still works while disabled/paused.
-            let restored = try paths.exchange(Request(op: .restore, session: "live-1"))
-            XCTAssertTrue(restored.ok)
-            XCTAssertEqual(restored.state, "paused")
-            XCTAssertGreaterThanOrEqual(driver.restores, 1)
+        // Restore still works while disabled/paused.
+        let restored = try paths.exchange(Request(op: .restore, session: "live-1"))
+        XCTAssertTrue(restored.ok)
+        XCTAssertEqual(restored.state, "paused")
+        XCTAssertGreaterThanOrEqual(driver.restores, 2)
 
-            // CLI unpause reflects in GET enabled=true.
-            XCTAssertTrue(try paths.control("unpause").contains("idle"))
-            let resumed = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(nil, service: server, paths: paths))
-            XCTAssertTrue(resumed.enabled)
-        }
-
-        // Restarting a fresh Service reloads persisted settings from disk.
-        let reloadedDriver = ConfigFakeDriver()
-        let restarted = try Service(paths: paths, driver: reloadedDriver)
-        try restarted.start()
-        defer { try? restarted.stop() }
-        let persisted = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(nil, service: restarted, paths: paths))
-        XCTAssertEqual(persisted, DisplayConfig(
+        // CLI unpause reflects in GET enabled=true and persists to settings.json.
+        XCTAssertTrue(try paths.control("unpause").contains("idle"))
+        let resumed = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(nil, service: server, paths: paths))
+        XCTAssertTrue(resumed.enabled)
+        let onDisk = try paths.readPreferences()
+        XCTAssertEqual(onDisk.displayConfig, DisplayConfig(
             enabled: true,
             disconnectPhysical: true,
             width: 2560,
@@ -366,6 +366,24 @@ final class DisplayConfigTests: XCTestCase {
             hiDPI: false,
             clients: [DisplayClientConfig(name: "abc", width: 3040, height: 1904)]
         ))
+    }
+
+    func testServiceReloadsPersistedSettingsOnStartup() throws {
+        let (dir, paths) = makeTempPaths()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = """
+        {"enabled":true,"disconnectPhysical":true,"width":2560,"height":1440,"fps":120,"hiDPI":false,"clients":[{"name":"abc","width":3040,"height":1904}]}
+        """
+        let saved = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(payload, paths: paths))
+        XCTAssertEqual(saved.fps, 120)
+
+        let driver = ConfigFakeDriver()
+        let restarted = try Service(paths: paths, driver: driver)
+        try restarted.start()
+        defer { try? restarted.stop() }
+        let persisted = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(nil, service: restarted, paths: paths))
+        XCTAssertEqual(persisted, saved)
     }
 
     func testConfigValidationErrorsAndCStringEdgeCases() throws {
@@ -412,14 +430,28 @@ final class DisplayConfigTests: XCTestCase {
             XCTAssertEqual(try decodeError(try callCString(payload, service: server, paths: paths)), expectedError, payload)
         }
 
-        // > 128 clients rejected.
+        // > 128 clients and > 128-byte UTF-8 client names rejected.
         let tooMany = (0...128).map { DisplayClientConfig(name: "c\($0)", width: 1920, height: 1080) }
         let tooManyData = try JSONEncoder().encode(DisplayConfig(clients: tooMany))
         let tooManyJSON = String(decoding: tooManyData, as: UTF8.self)
         XCTAssertEqual(try decodeError(try callCString(tooManyJSON, service: server, paths: paths)), "invalid_client")
 
+        let longNameData = try JSONEncoder().encode(DisplayConfig(clients: [
+            DisplayClientConfig(name: String(repeating: "é", count: 65), width: 1920, height: 1080),
+        ]))
+        let longNameJSON = String(decoding: longNameData, as: UTF8.self)
+        XCTAssertEqual(try decodeError(try callCString(longNameJSON, service: server, paths: paths)), "invalid_client")
+
         // Preferences remain untouched after all rejected writes.
         XCTAssertEqual(server.preferences(), Preferences())
+
+        // Exact 128-byte UTF-8 client name and per-client 0x0 override are accepted.
+        let maxNameConfig = DisplayConfig(clients: [
+            DisplayClientConfig(name: String(repeating: "é", count: 64), width: 0, height: 0),
+        ])
+        let maxNameJSON = String(decoding: try JSONEncoder().encode(maxNameConfig), as: UTF8.self)
+        let accepted = try JSONDecoder().decode(DisplayConfig.self, from: try callCString(maxNameJSON, service: server, paths: paths))
+        XCTAssertEqual(accepted, maxNameConfig)
 
         // Stopped service rejects POST cleanly.
         try server.stop()

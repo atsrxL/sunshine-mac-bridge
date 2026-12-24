@@ -313,6 +313,21 @@ final class PhysicalTests: XCTestCase {
         XCTAssertEqual(headlessRig.calls[0].1, true)
     }
 
+    func testUnmappedHDMIIDIsScopedToTheLoginThatDisabledIt() throws {
+        var (record, physical, virtual) = try makeFixture()
+        let rig = DisplayRig([virtual])
+        record.disconnectSession = "another-login"
+        assertFailure("physical_display_missing") { try record.reconnectPhysical(using: rig.io) }
+        guard let session = Journal.loginSession else { throw XCTSkip("No WindowServer session") }
+        record.disconnectSession = session
+        rig.uuidOverride[physical.id] = "other-panel"
+        assertFailure("physical_display_missing") { try record.reconnectPhysical(using: rig.io) }
+        rig.uuidOverride.removeAll()
+        try record.reconnectPhysical(using: rig.io)
+        XCTAssertEqual(rig.calls.map { $0.0 }, [physical.id])
+        XCTAssertTrue(rig.calls[0].1)
+    }
+
     func testReconnectPhysicalRecoversOnlineInactiveDisplay() throws {
         let (record, physical, virtual) = try makeFixture()
         var inactivePhysical = physical

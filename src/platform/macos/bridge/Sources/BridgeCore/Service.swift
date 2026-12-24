@@ -166,8 +166,9 @@ public final class Service {
             guard let self, !self.stopped else { return }
             let old = self.session.state
             do {
-                if let manager = self.session.driver as? DisplayManager, manager.requiresRescue && !manager.pulse() {
-                    try self.session.end()
+                if let manager = self.session.driver as? DisplayManager, manager.requiresRescue {
+                    if manager.observeReconnect() { self.publish() }
+                    else if !manager.pulse() { try self.session.end() }
                 }
                 try self.session.reap()
             }
