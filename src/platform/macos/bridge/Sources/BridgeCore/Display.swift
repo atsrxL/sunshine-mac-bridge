@@ -108,6 +108,14 @@ struct Journal: Codable {
     let original: [Screen]
     var virtualUUID: String?
     var ownedLayout: [Screen]?
+    // Before UUID discovery, keep the ID across release timeouts in this process only.
+    var attachingID: UInt32?
+    private enum CodingKeys: String, CodingKey { case original, virtualUUID, ownedLayout }
+
+    func owns(_ screen: Screen) -> Bool {
+        if let virtualUUID { return screen.uuid == virtualUUID }
+        return screen.id == attachingID
+    }
 
     /// WindowServer can restore the previous streaming arrangement during hot-plug.
     /// Derive it from the pre-attach snapshot, never from an untrusted new topology.
@@ -193,6 +201,7 @@ public final class DisplayManager: OutputDriver {
         owned = output
         let id = output.displayID
         guard !before.contains(where: { $0.id == id }) else { throw Failure("id_collision") }
+        journal?.attachingID = id
         try waitFor("virtual_not_active", until: deadline) {
             guard CGDisplayIsOnline(id) != 0, CGDisplayIsActive(id) != 0, CGDisplayIsInMirrorSet(id) == 0,
                   let current = try Screen.read().first(where: { $0.id == id && $0.usable }) else { return false }
@@ -239,11 +248,7 @@ public final class DisplayManager: OutputDriver {
         }
         guard let record = journal else { return }
         let current = try Screen.read()
-        let ours = record.virtualUUID
-        // Early attach failure can precede UUID discovery. Only a live owner
-        // can supply the transient display ID, never a journal from another run.
-        let ownedID = owned?.displayID
-        let others = current.filter { $0.uuid != ours && $0.id != ownedID }
+        let others = current.filter { !record.owns($0) }
         guard others.contains(where: { $0.active && $0.online }) else { throw Failure("no_recovery_output") }
 
         let exact = record.canUndo(current)
@@ -262,7 +267,7 @@ public final class DisplayManager: OutputDriver {
         owned = nil
         try waitFor("release_pending", until: now() + 2) {
             let screens = try Screen.read()
-            return !screens.contains(where: { ours != nil ? $0.uuid == ours : $0.id == ownedID }) &&
+            return !screens.contains(where: record.owns) &&
                 screens.contains(where: { $0.active && $0.main })
         }
         let after = try Screen.read()

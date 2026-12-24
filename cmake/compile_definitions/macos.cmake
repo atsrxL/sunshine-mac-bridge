@@ -39,11 +39,6 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${IOKIT_LIBRARY}
         ${VIDEO_TOOLBOX_LIBRARY})
 
-if(SUNSHINE_MACOS_BRIDGE)
-    include("${CMAKE_CURRENT_LIST_DIR}/../dependencies/macos_bridge.cmake")
-    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES sunshine_bridge)
-endif()
-
 set(APPLE_PLIST_TEMPLATE "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/build/Info.plist.in")
 set(APPLE_PLIST_FILE "${CMAKE_BINARY_DIR}/Info.plist")
 set(APPLE_ENTITLEMENTS_FILE "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/entitlements.plist")

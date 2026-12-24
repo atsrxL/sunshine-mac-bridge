@@ -1,5 +1,12 @@
 # macos specific target definitions
 
+# Only the application owns the Swift service. Upstream tests initialize
+# display selection before main() and probe encoders without a virtual screen.
+if(SUNSHINE_MACOS_BRIDGE)
+    include("${CMAKE_CURRENT_LIST_DIR}/../dependencies/macos_bridge.cmake")
+    target_link_libraries(sunshine sunshine_bridge)
+endif()
+
 if (SUNSHINE_BUILD_HOMEBREW)
     target_link_options(sunshine PRIVATE LINKER:-sectcreate,__TEXT,__info_plist,${APPLE_PLIST_FILE})
 else()

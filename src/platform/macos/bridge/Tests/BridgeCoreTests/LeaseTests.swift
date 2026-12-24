@@ -74,6 +74,23 @@ final class LeaseTests: XCTestCase {
         XCTAssertEqual(driver.restores, 1)
     }
 
+    func testEarlyReleaseRetainsIdentityAcrossRetriesOnlyInThisProcess() throws {
+        let output = Screen(uuid: "output", id: 7, x: 0, y: 0,
+            mode: Mode(w: 1520, h: 952, pixelsW: 3040, pixelsH: 1904, refresh: 60, number: 2),
+            active: true, online: true, main: true, mirrored: false, mirrors: 0)
+        var record = Journal(original: [], attachingID: output.id)
+        // No UUID yet. After releasing the native object, both the timed-out
+        // attempt and the next attempt must still see the pending output.
+        for screens in [[output], [output], []] {
+            XCTAssertEqual(screens.contains(where: record.owns), !screens.isEmpty)
+        }
+        let recovered = try JSONDecoder().decode(Journal.self, from: JSONEncoder().encode(record))
+        XCTAssertNil(recovered.attachingID)
+        XCTAssertFalse(recovered.owns(output))
+        record.virtualUUID = "different"
+        XCTAssertFalse(record.owns(output))
+    }
+
     func testRememberedLayoutMustMatchExactly() throws {
         let panel = Screen(uuid: "a", id: 3, x: 0, y: 0,
             mode: Mode(w: 1920, h: 1080, pixelsW: 1920, pixelsH: 1080, refresh: 50, number: 48),
