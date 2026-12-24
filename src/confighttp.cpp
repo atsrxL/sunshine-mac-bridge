@@ -9,6 +9,7 @@
 // standard includes
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -35,6 +36,10 @@
   #include <Windows.h>
 #endif
 
+#ifdef __APPLE__
+  #include "platform/macos/display_bridge.h"
+#endif
+
 // local includes
 #include "config.h"
 #include "confighttp.h"
@@ -55,6 +60,16 @@
 #include "uuid.h"
 
 using namespace std::literals;
+
+#if defined(__APPLE__) && defined(SUNSHINE_MACOS_BRIDGE)
+/**
+ * @brief Read or update the macOS virtual display bridge configuration.
+ *
+ * @param json Full UTF-8 JSON configuration payload to persist, or `nullptr` to read the current configuration.
+ * @return Newly allocated UTF-8 JSON string that the caller must release with `std::free`, or `nullptr` on failure.
+ */
+extern "C" char *sdb_display_config(const char *json);
+#endif
 
 namespace confighttp {
   namespace fs = std::filesystem;
@@ -1431,6 +1446,12 @@ namespace confighttp {
       output_tree[name] = std::move(value);
     }
 
+#if defined(__APPLE__) && defined(SUNSHINE_MACOS_BRIDGE)
+    if (display_bridge::enabled()) {
+      output_tree["macos_display_bridge"] = true;
+    }
+#endif
+
     send_response(response, output_tree);
   }
 
@@ -2042,6 +2063,45 @@ namespace confighttp {
     send_response(response, output_tree);
   }
 
+#if defined(__APPLE__) && defined(SUNSHINE_MACOS_BRIDGE)
+  /**
+   * @brief Read the live display preferences or apply a complete replacement on the bridge queue.
+   * @param response JSON configuration or validation error.
+   * @param request Authenticated GET or CSRF-protected POST.
+   * @api_examples{/api/macos/display| GET| null}
+   * @api_examples{/api/macos/display| POST| {"enabled":true,"disconnectPhysical":false,"width":0,"height":0,"fps":60,"hiDPI":true,"clients":[]}}
+   */
+  void macOSDisplayConfig(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const bool update = request->method == "POST";
+    std::string body;
+    if (update) {
+      if (!validate_csrf_token(response, request, get_client_id(request)) || !check_content_type(response, request, "application/json")) {
+        return;
+      }
+      body = request->content.string();
+      if (body.size() > 65536 || body.find('\0') != std::string::npos) {
+        bad_request(response, request, "Invalid display settings payload");
+        return;
+      }
+    }
+
+    const std::unique_ptr<char, decltype(&std::free)> raw {sdb_display_config(update ? body.c_str() : nullptr), &std::free};
+    if (!raw) {
+      response->write(SimpleWeb::StatusCode::server_error_service_unavailable);
+      return;
+    }
+    const auto result = nlohmann::json::parse(raw.get());
+    if (result.contains("error")) {
+      bad_request(response, request, result.at("error").get<std::string>());
+      return;
+    }
+    send_response(response, result);
+  }
+#endif
+
   /**
    * @brief Get the current libvirtualhid machine license status.
    *
@@ -2380,6 +2440,12 @@ namespace confighttp {
     server.resource["^/api/virtual-input/license$"]["GET"] = getVirtualInputLicense;
     server.resource["^/api/virtual-input/license$"]["POST"] = updateVirtualInputLicense;
     server.resource["^/api/virtual-input/status$"]["GET"] = getVirtualInputStatus;
+#if defined(__APPLE__) && defined(SUNSHINE_MACOS_BRIDGE)
+    if (display_bridge::enabled()) {
+      server.resource["^/api/macos/display$"]["GET"] = macOSDisplayConfig;
+      server.resource["^/api/macos/display$"]["POST"] = macOSDisplayConfig;
+    }
+#endif
 
     // static/dynamic resources
     server.resource["^/images/sunshine.ico$"]["GET"] = getFaviconImage;

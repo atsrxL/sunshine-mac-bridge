@@ -113,11 +113,15 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                         assert r["hdr"] is False and r["client"] == (expected_name if not generations else "")
                         generations.append(r["session"])
                     else:
+                        if op == "confirm":
+                            assert r.pop("fps") == (120 if mutation == "too-fast" else 60)
                         assert set(r) == {"v", "id", "session", "op"}
                         assert r["session"] == generations[-1]
                     reply = {"v": 1, "id": r["id"], "ok": True}
                     if op != "restore":
                         reply["display"] = 73
+                    if mutation == "too-fast":
+                        reply["ok"] = False
                     if isinstance(mutation, dict):
                         reply.update(mutation)
                     payload = json.dumps(reply).encode()
@@ -160,7 +164,7 @@ def main():
                         "-I", source, source / "display_bridge.mm", driver,
                         "-framework", "AppKit", "-o", exe], check=True)
         try:
-            steps = [("prepare", "limit"), ("confirm", None), ("prepare", None), ("confirm", None),
+            steps = [("prepare", "limit"), ("confirm", None), ("prepare", None), ("confirm", "too-fast"), ("confirm", None),
                      ("restore", None), ("prepare", None), ("confirm", None), ("restore", None)]
             run(work, exe, "ok", steps, "平板", "平板")
             run(work, exe, "ok", steps, "é" * 64, "é" * 64)

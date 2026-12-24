@@ -88,7 +88,7 @@ codesign --force --sign - --entitlements "$root/src_assets/macos/entitlements.pl
 codesign --verify --deep --strict -R='identifier "local.sunshine.DisplayBridge.Host"' "$app"
 lipo "$bin" -verify_arch arm64
 nm -gjU "$bin" > "$stage/exports.txt"
-for entry in _sdb_control _sdb_start _sdb_stop; do
+for entry in _sdb_control _sdb_start _sdb_stop _sdb_display_config; do
     grep -Fxq "$entry" "$stage/exports.txt" || { echo "Missing bridge entry point: $entry" >&2; exit 1; }
 done
 

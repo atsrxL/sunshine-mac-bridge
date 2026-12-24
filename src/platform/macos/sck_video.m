@@ -65,7 +65,7 @@
   self.frameHeight = (int) CGDisplayModeGetPixelHeight(mode);
   CGDisplayModeRelease(mode);
   self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-  // The validated display already scans at 60 Hz. A second 1/60 filter
+  // The validated display sets the cadence. A second interval filter
   // drops updates arriving just inside its boundary. Follow display events.
   self.minFrameDuration = kCMTimeZero;
   return self;

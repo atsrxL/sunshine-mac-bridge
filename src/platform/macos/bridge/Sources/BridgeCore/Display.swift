@@ -19,9 +19,10 @@ extension Mode {
     }
 
     func matches(_ target: Target) -> Bool {
-        w * 2 == target.width && h * 2 == target.height &&
-        pixelsW == target.width && pixelsH == target.height &&
-        abs(refresh - Double(target.hz)) < 0.1
+        let scale = target.hiDPI ? 2 : 1
+        return w * scale == target.width && h * scale == target.height &&
+            pixelsW == target.width && pixelsH == target.height &&
+            abs(refresh - Double(target.hz)) < 0.1
     }
 
     var description: String { "\(w)x\(h) @ \(pixelsW)x\(pixelsH) \(refresh)Hz" }
@@ -96,7 +97,7 @@ private func selectMode(_ id: UInt32, _ target: Target) throws {
     let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
     guard let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode],
           let selected = modes.first(where: { Mode($0).matches(target) }) else {
-        throw Failure("exact_hidpi_mode_missing")
+        throw Failure(target.hiDPI ? "exact_hidpi_mode_missing" : "exact_mode_missing")
     }
     try transaction { c in
         guard CGConfigureDisplayWithDisplayMode(c, id, selected, nil) == .success
@@ -106,11 +107,12 @@ private func selectMode(_ id: UInt32, _ target: Target) throws {
 
 struct Journal: Codable {
     let original: [Screen]
+    var restorePhysical: Bool?
     var virtualUUID: String?
     var ownedLayout: [Screen]?
     // Before UUID discovery, keep the ID across release timeouts in this process only.
     var attachingID: UInt32?
-    private enum CodingKeys: String, CodingKey { case original, virtualUUID, ownedLayout }
+    private enum CodingKeys: String, CodingKey { case original, virtualUUID, ownedLayout, restorePhysical }
 
     func owns(_ screen: Screen) -> Bool {
         if let virtualUUID { return screen.uuid == virtualUUID }
@@ -139,7 +141,7 @@ struct Journal: Codable {
     }
 
     // Never replay a snapshot onto a new screen, changed mirror group, changed
-    // user mode or external layout. The physical outputs stay online throughout.
+    // user mode or external layout.
     func canUndo(_ current: [Screen]) -> Bool {
         guard let ownedLayout else { return false }
         return current == ownedLayout
@@ -150,6 +152,47 @@ public final class DisplayManager: OutputDriver {
     private let file: URL
     private var owned: SDBOutput?
     private var journal: Journal?
+    var pulse: () -> Bool = { false }
+    var requiresRescue: Bool { journal?.restorePhysical == true }
+
+    /// The independent watcher may enable the saved output, never remove
+    /// the host's virtual display or take ownership of its journal.
+    public static func rescuePhysical(directory: URL) throws {
+        let file = directory.appendingPathComponent("layout.json")
+        let record = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
+        if record.restorePhysical == true { try record.reconnectPhysical() }
+    }
+
+    private func reconnect(_ record: Journal) throws {
+        guard record.restorePhysical == true, let panel = record.original.first else { return }
+        // WindowServer can briefly lose the UUID mapping while the output goes offline.
+        var submitted = false
+        try waitFor("physical_reconnect", until: now() + 2) {
+            if !submitted {
+                try record.reconnectPhysical()
+                submitted = true
+            }
+            return try Screen.read().contains { $0.uuid == panel.uuid && $0.usable }
+        }
+    }
+
+    private func disconnect(_ record: inout Journal, until deadline: Double) throws {
+        lastEvent = "无法断开，已保留物理屏"
+        guard pulse(), let virtual = record.ownedLayout?.first(where: record.owns) else { return }
+        record.restorePhysical = true
+        try save(record)
+        do {
+            try record.disconnectPhysical()
+            try waitFor("physical_disconnect", until: min(deadline, now() + 1.5)) {
+                try Screen.read() == [virtual]
+            }
+            lastEvent = "物理屏已断开"
+        } catch {
+            try reconnect(record)
+            record.restorePhysical = nil
+            try save(record)
+        }
+    }
     public private(set) var lastEvent = "idle"
 
     public init(directory: URL) {
@@ -189,7 +232,7 @@ public final class DisplayManager: OutputDriver {
 
     public static var canPrepare: Bool { (try? initialLayout()) != nil }
 
-    func prepare(_ target: Target, deadline: Double) throws -> UInt32 {
+    func prepare(_ target: Target, disconnectPhysical: Bool, deadline: Double) throws -> UInt32 {
         guard owned == nil else { throw Failure("already_owned") }
         try restore()
         let before = try Self.initialLayout()
@@ -197,7 +240,7 @@ public final class DisplayManager: OutputDriver {
         var record = Journal(original: before)
         try save(record)
         guard let output = SDBOutput(width: UInt32(target.width), height: UInt32(target.height),
-                                     hz: Double(target.hz)) else { throw Failure("virtual_create") }
+                                     hz: Double(target.hz), hiDPI: target.hiDPI) else { throw Failure("virtual_create") }
         owned = output
         let id = output.displayID
         guard !before.contains(where: { $0.id == id }) else { throw Failure("id_collision") }
@@ -209,7 +252,7 @@ public final class DisplayManager: OutputDriver {
             return true
         }
         try save(record)
-        try waitFor("hidpi_readback", until: deadline) {
+        try waitFor(target.hiDPI ? "hidpi_readback" : "mode_readback", until: deadline) {
             if let current = CGDisplayCopyDisplayMode(id), Mode(current).matches(target) { return true }
             try selectMode(id, target)
             return CGDisplayCopyDisplayMode(id).map { Mode($0).matches(target) } ?? false
@@ -229,7 +272,8 @@ public final class DisplayManager: OutputDriver {
             }
         }
         try waitFor("layout_readback", until: deadline) { self.check(id, target) }
-        lastEvent = "verified_srgb_hidpi_physical_connected"
+        lastEvent = "物理屏已保留"
+        if disconnectPhysical { try disconnect(&record, until: deadline) }
         return id
     }
 
@@ -238,6 +282,7 @@ public final class DisplayManager: OutputDriver {
               let screen = layout.first(where: { $0.id == id }), screen.uuid == journal?.virtualUUID,
               screen.usable, screen.mode.matches(target), SDBProfile(id) == srgb
         else { return false }
+        if requiresRescue { return screen.main && layout == [screen] }
         return screen.main && layout == journal?.ownedLayout &&
             layout.allSatisfy { $0.id == id || ($0.usable && $0.right <= 0) }
     }
@@ -247,6 +292,7 @@ public final class DisplayManager: OutputDriver {
             journal = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
         }
         guard let record = journal else { return }
+        try reconnect(record)
         let current = try Screen.read()
         let others = current.filter { !record.owns($0) }
         guard others.contains(where: { $0.active && $0.online }) else { throw Failure("no_recovery_output") }

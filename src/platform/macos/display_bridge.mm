@@ -103,8 +103,8 @@ namespace display_bridge {
     /// @brief Exchange a single bounded JSON line, returning zero on any failure.
     uint32_t exchange(NSString *op, NSDictionary *fields = nil) {
       @autoreleasepool {
-        // Restore waits for two WindowServer transitions, each bounded at two seconds.
-        const auto budget = fields ? 8000 : ([op isEqual:@"restore"] ? 5000 : 1500);
+        // Restore waits for up to three WindowServer transitions, each bounded at two seconds.
+        const auto budget = [op isEqual:@"prepare"] ? 8000 : ([op isEqual:@"restore"] ? 7500 : 1500);
         const auto until = clock::now() + std::chrono::milliseconds(budget);
         const auto &dir = socket_directory();
         const auto path = dir + "/control.sock";
@@ -372,7 +372,7 @@ namespace display_bridge {
     auto &s = state();
     std::lock_guard lock(s.lock);
     // One NV12 buffer is shared by all encoders. The zero-copy path has no scaler.
-    if (hdr || fps != 60 || width <= 0 || height <= 0 || (!prepared && (width != s.video_width || height != s.video_height)) || !s.display || exchange(@"confirm") != s.display) {
+    if (hdr || (fps != 60 && fps != 120) || width <= 0 || height <= 0 || (!prepared && (width != s.video_width || height != s.video_height)) || !s.display || exchange(@"confirm", @{@"fps": @(fps)}) != s.display) {
       return false;
     }
     s.video_width = width;

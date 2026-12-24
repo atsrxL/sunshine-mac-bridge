@@ -8,7 +8,7 @@ private final class Fake: OutputDriver {
     var healthy = true
     var fail = false
     var failRestore = false
-    func prepare(_ target: Target, deadline: Double) throws -> UInt32 {
+    func prepare(_ target: Target, disconnectPhysical: Bool, deadline: Double) throws -> UInt32 {
         allocations += 1
         if fail { throw Failure("probe_failed") }
         return UInt32(allocations)

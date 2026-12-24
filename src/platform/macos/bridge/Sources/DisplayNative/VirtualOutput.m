@@ -52,34 +52,47 @@ static NSString *const profile = @"/System/Library/ColorSync/Profiles/sRGB Profi
 }
 
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz {
+  return [self initWithWidth:width height:height hz:hz hiDPI:YES];
+}
+
+- (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz hiDPI:(BOOL)hiDPI {
   self = [super init];
-  if (!self || ![SDBOutput available]) {
+  if (!self || ![SDBOutput available] || width == 0 || height == 0 || hz <= 0 || (hiDPI && (width < 2 || height < 2))) {
     return nil;
   }
   @try {
     id<Descriptor> d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
-    d.name = @"Sunshine Bridge HiDPI";
+    double ppi = hiDPI ? 220.0 : 110.0;
+    d.name = hiDPI ? @"Sunshine Bridge HiDPI" : @"Sunshine Bridge";
     d.queue = dispatch_get_main_queue();
     d.vendorID = vendor;
     d.productID = product;
     d.serialNum = serialNumber;
     d.maxPixelsWide = width;
     d.maxPixelsHigh = height;
-    d.sizeInMillimeters = CGSizeMake(width * 25.4 / 220, height * 25.4 / 220);
+    d.sizeInMillimeters = CGSizeMake(width * 25.4 / ppi, height * 25.4 / ppi);
     d.redPrimary = CGPointMake(0.64, 0.33);
     d.greenPrimary = CGPointMake(0.30, 0.60);
     d.bluePrimary = CGPointMake(0.15, 0.06);
     d.whitePoint = CGPointMake(0.3127, 0.3290);
 
     Class mode = NSClassFromString(@"CGVirtualDisplayMode");
-    id logical = [(id<Mode>) [mode alloc] initWithWidth:width / 2 height:height / 2 refreshRate:hz];
     id native = [(id<Mode>) [mode alloc] initWithWidth:width height:height refreshRate:hz];
-    if (!native || !logical) {
+    if (!native) {
       return nil;
     }
     id<Settings> s = [NSClassFromString(@"CGVirtualDisplaySettings") new];
-    s.hiDPI = 1;
-    s.modes = @[logical, native];
+    if (hiDPI) {
+      id logical = [(id<Mode>) [mode alloc] initWithWidth:width / 2 height:height / 2 refreshRate:hz];
+      if (!logical) {
+        return nil;
+      }
+      s.hiDPI = 1;
+      s.modes = @[logical, native];
+    } else {
+      s.hiDPI = 0;
+      s.modes = @[native];
+    }
     _owned = [(id<Output>) [NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
     if (!_owned || ![_owned applySettings:s] || !_owned.displayID) {
       return nil;

@@ -17,6 +17,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// @param width Physical width in pixels.
 /// @param height Physical height in pixels.
 /// @param hz Refresh rate in Hz.
+/// @param hiDPI YES for 2x HiDPI scaling, NO for 1x native scaling.
+/// @return The owned output, or nil when configuration failed.
+- (nullable instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz hiDPI:(BOOL)hiDPI;
+/// @brief Create an sRGB-capable 2x HiDPI virtual output.
+/// @param width Physical width in pixels.
+/// @param height Physical height in pixels.
+/// @param hz Refresh rate in Hz.
 /// @return The owned output, or nil when configuration failed.
 - (nullable instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz;
 /// @brief Select the system sRGB profile for this output.

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import DisplayNative
 import OSLog
 
@@ -28,13 +29,16 @@ public struct Paths {
 
     public func readPreferences() throws -> Preferences {
         if !FileManager.default.fileExists(atPath: settings.path) { return Preferences() }
-        return try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: settings))
+        let decoded = try JSONDecoder().decode(Preferences.self, from: Data(contentsOf: settings))
+        return try decoded.validated()
     }
 
-    func writePreferences(_ prefs: Preferences) throws {
+    public func writePreferences(_ prefs: Preferences) throws {
+        let valid = try prefs.validated()
+        try ensure()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(prefs).write(to: settings, options: .atomic)
+        try encoder.encode(valid).write(to: settings, options: .atomic)
     }
 
     public func control(_ op: String) throws -> String {
@@ -97,8 +101,10 @@ public final class Service {
     private let slots = DispatchSemaphore(value: 8)
     public var onChange: ((String) -> Void)?
 
-    public convenience init(paths: Paths = .standard) throws {
-        try self.init(paths: paths, driver: DisplayManager(directory: paths.root))
+    public convenience init(paths: Paths = .standard, pulse: @escaping () -> Bool = { false }) throws {
+        let manager = DisplayManager(directory: paths.root)
+        manager.pulse = pulse
+        try self.init(paths: paths, driver: manager)
     }
 
     init(paths: Paths, driver: OutputDriver) throws {
@@ -159,7 +165,12 @@ public final class Service {
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped else { return }
             let old = self.session.state
-            do { try self.session.reap() }
+            do {
+                if let manager = self.session.driver as? DisplayManager, manager.requiresRescue && !manager.pulse() {
+                    try self.session.end()
+                }
+                try self.session.reap()
+            }
             catch { self.session.lastFailure = "restore_pending" }
             if old != self.session.state { self.publish() }
         }
@@ -183,18 +194,52 @@ public final class Service {
     private func publish() {
         var text = session.state
         if let lease = session.lease { text += " · \(lease.target.width)×\(lease.target.height) · #\(lease.display)" }
+        if session.lease != nil, let manager = session.driver as? DisplayManager {
+            text += " · " + manager.lastEvent
+        }
         if let failure = session.lastFailure { text += " · \(failure)" }
         let message = text
         let handler = onChange
         DispatchQueue.main.async { handler?(message) }
     }
 
+    public func preferences() -> Preferences {
+        serial.sync { session.preferences }
+    }
+
+    public func replacePreferences(_ updated: Preferences) throws -> Preferences {
+        try serial.sync {
+            guard !stopped else { throw Failure("bridge_stopped") }
+            let valid = try updated.validated()
+            try session.save(valid)
+            session.preferences = valid
+            if !valid.paused && session.lastFailure == "paused" {
+                session.lastFailure = nil
+            }
+            publish()
+            return valid
+        }
+    }
+
+    public func update(client: String, resolution: Resolution?) throws {
+        try serial.sync {
+            guard !stopped else { throw Failure("bridge_stopped") }
+            var prefs = session.preferences
+            try prefs.update(client: client, resolution: resolution)
+            try session.save(prefs)
+            session.preferences = prefs
+            publish()
+        }
+    }
+
     public func update(client: String, target: Target?) throws {
         try serial.sync {
+            guard !stopped else { throw Failure("bridge_stopped") }
             var prefs = session.preferences
             try prefs.update(client: client, target: target)
             try session.save(prefs)
             session.preferences = prefs
+            publish()
         }
     }
 
@@ -206,4 +251,83 @@ public final class Service {
             self.publish()
         }
     }
+}
+
+private struct ConfigErrorReply: Codable {
+    let error: String
+}
+
+private let maxDisplayConfigBytes = 65_536
+
+private func encodeCompactJSON<T: Encodable>(_ value: T) -> String {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    if let data = try? encoder.encode(value),
+       let text = String(data: data, encoding: .utf8) {
+        return text
+    }
+    return "{\"error\":\"encoding_failed\"}"
+}
+
+private func encodeConfigError(_ message: String) -> String {
+    encodeCompactJSON(ConfigErrorReply(error: message))
+}
+
+public func handleDisplayConfig(
+    json: String?,
+    service: Service? = nil,
+    paths: Paths = .standard
+) -> String {
+    do {
+        guard let json else {
+            let prefs = try service?.preferences() ?? paths.readPreferences()
+            return encodeCompactJSON(prefs.displayConfig)
+        }
+        guard let data = json.data(using: .utf8) else {
+            return encodeConfigError("invalid_utf8")
+        }
+        let decoded: DisplayConfig
+        do {
+            decoded = try JSONDecoder().decode(DisplayConfig.self, from: data)
+        } catch {
+            return encodeConfigError("invalid_json")
+        }
+        let updated = try Preferences(config: decoded)
+        let saved: Preferences
+        if let service {
+            saved = try service.replacePreferences(updated)
+        } else {
+            try paths.writePreferences(updated)
+            saved = updated
+        }
+        return encodeCompactJSON(saved.displayConfig)
+    } catch let failure as Failure {
+        return encodeConfigError(failure.description)
+    } catch {
+        return encodeConfigError("local_io_failed")
+    }
+}
+
+public func sdbDisplayConfigCString(
+    _ rawJSON: UnsafePointer<CChar>?,
+    service: Service? = nil,
+    paths: Paths = .standard
+) -> UnsafeMutablePointer<CChar>? {
+    let response: String
+    if let rawJSON {
+        let length = strnlen(rawJSON, maxDisplayConfigBytes + 1)
+        if length > maxDisplayConfigBytes {
+            response = encodeConfigError("payload_too_large")
+        } else {
+            let data = Data(bytes: rawJSON, count: length)
+            if let text = String(data: data, encoding: .utf8) {
+                response = handleDisplayConfig(json: text, service: service, paths: paths)
+            } else {
+                response = encodeConfigError("invalid_utf8")
+            }
+        }
+    } else {
+        response = handleDisplayConfig(json: nil, service: service, paths: paths)
+    }
+    return strdup(response)
 }

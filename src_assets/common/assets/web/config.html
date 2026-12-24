@@ -68,7 +68,7 @@
           </template>
 
           <div class="config-actions">
-            <button class="btn btn-primary" @click="save">
+            <button class="btn btn-primary" :disabled="virtualDisplaySaving" @click="save">
               <save :size="18" class="icon"></save>
               {{ $t('_common.save') }}
             </button>
@@ -84,8 +84,14 @@
           <div class="alert alert-success mb-4" v-if="saved && !restarted">
             <b>{{ $t('_common.success') }}</b> {{ $t('config.apply_note') }}
           </div>
+          <div class="alert alert-success mb-4" v-if="virtualDisplaySaved && !restarted">
+            <b>{{ $t('_common.success') }}</b> {{ $t('config.macos_display_saved_note') }}
+          </div>
           <div class="alert alert-success mb-4" v-if="restarted">
             <b>{{ $t('_common.success') }}</b> {{ $t('config.restart_note') }}
+          </div>
+          <div class="alert alert-danger mb-4" v-if="virtualDisplayError">
+            <b>{{ $t('_common.error') }}</b> {{ virtualDisplayError }}
           </div>
 
       <!-- General Tab -->
@@ -109,6 +115,12 @@
         :platform="platform"
       >
       </audio-video>
+
+      <!-- Virtual Display Tab -->
+      <virtual-display
+        v-if="currentTab === 'virtual-display' && virtualDisplayConfig"
+        :config="virtualDisplayConfig">
+      </virtual-display>
 
       <!-- Network Tab -->
       <network
@@ -155,6 +167,7 @@
   import Files from './configs/tabs/Files.vue'
   import Advanced from './configs/tabs/Advanced.vue'
   import AudioVideo from './configs/tabs/AudioVideo.vue'
+  import VirtualDisplay from './configs/tabs/VirtualDisplay.vue'
   import ContainerEncoders from './configs/tabs/ContainerEncoders.vue'
   import {$tp, usePlatformI18n} from './platform-i18n'
   import {
@@ -163,6 +176,7 @@
     FileCog,
     Gamepad2,
     Gpu,
+    Monitor,
     Network as NetworkIcon,
     Save,
     Search,
@@ -181,8 +195,9 @@
       Network,
       Files,
       Advanced,
-      // They will be accessible via audio-video, container-encoders only.
+      // They will be accessible via audio-video, virtual-display, container-encoders only.
       AudioVideo,
+      VirtualDisplay,
       ContainerEncoders,
       // icons
       Cpu,
@@ -190,6 +205,7 @@
       FileCog,
       Gamepad2,
       Gpu,
+      Monitor,
       NetworkIcon,
       Save,
       Search,
@@ -203,6 +219,13 @@
         saved: false,
         restarted: false,
         config: null,
+        initialConfigJson: "",
+        virtualDisplayAvailable: false,
+        virtualDisplayConfig: null,
+        virtualDisplaySavedSnapshot: "",
+        virtualDisplaySaving: false,
+        virtualDisplaySaved: false,
+        virtualDisplayError: "",
         currentTab: "general",
         searchQuery: "",
         tabs: [ // TODO: Move the options to each Component instead, encapsulate.
@@ -396,6 +419,12 @@
       encoderTabs() {
         return this.tabs.filter(tab => ENCODER_TAB_IDS.has(tab.id));
       },
+      isVirtualDisplayDirty() {
+        if (!this.virtualDisplayAvailable || !this.virtualDisplayConfig) {
+          return false;
+        }
+        return JSON.stringify(this.virtualDisplayConfig) !== this.virtualDisplaySavedSnapshot;
+      },
       allConfigOptions() {
         const options = [];
         this.tabs.forEach(tab => {
@@ -407,6 +436,16 @@
               tabId: tab.id
             });
           });
+          if (Array.isArray(tab.searchOptions)) {
+            tab.searchOptions.forEach(option => {
+              options.push({
+                key: option.key,
+                label: option.label,
+                tab: this.$t(tab.nameKey),
+                tabId: tab.id
+              });
+            });
+          }
         });
         return options;
       },
@@ -419,12 +458,25 @@
         );
       }
     },
+    watch: {
+      virtualDisplayConfig: {
+        deep: true,
+        handler() {
+          if (this._updatingVirtualDisplayFromApi) {
+            return;
+          }
+          this.virtualDisplaySaved = false;
+          this.virtualDisplayError = "";
+        },
+      },
+    },
     created() {
       fetch("./api/config")
         .then((r) => r.json())
         .then((r) => {
           this.config = r;
           this.platform = this.config.platform;
+          const hasMacOSDisplayBridge = this.config.macos_display_bridge === true;
 
           var app = document.getElementById("app");
           if (this.platform === "windows") {
@@ -447,6 +499,7 @@
           delete this.config.platform;
           delete this.config.status;
           delete this.config.version;
+          delete this.config.macos_display_bridge;
 
           // TODO: let each tab's Component handle it's own data instead of doing it here
 
@@ -467,6 +520,13 @@
               }
             });
           });
+
+          this.initialConfigJson = JSON.stringify(this.buildConfigPayload());
+          this.handleHash();
+
+          if (this.platform === "macos" && hasMacOSDisplayBridge) {
+            this.loadVirtualDisplayConfig();
+          }
         });
     },
     methods: {
@@ -475,6 +535,7 @@
           'general': 'Settings',
           'input': 'Gamepad2',
           'av': 'Volume2',
+          'virtual-display': 'Monitor',
           'network': 'NetworkIcon',
           'files': 'FileCog',
           'advanced': 'Sliders',
@@ -488,16 +549,225 @@
         };
         return iconMap[tabId] || 'Settings';
       },
+      normalizeVirtualDisplayConfig(raw) {
+        const source = raw && typeof raw === "object" ? raw : {};
+        const clients = Array.isArray(source.clients)
+          ? source.clients.map((client) => ({
+              name: typeof client?.name === "string" ? client.name : "",
+              width: Number.isFinite(Number(client?.width)) ? Math.trunc(Number(client.width)) : 3040,
+              height: Number.isFinite(Number(client?.height)) ? Math.trunc(Number(client.height)) : 1904,
+            }))
+          : [];
+        const rawWidth = Number(source.width);
+        const rawHeight = Number(source.height);
+        const rawFps = Number(source.fps);
+        return {
+          enabled: source.enabled !== false,
+          disconnectPhysical: Boolean(source.disconnectPhysical),
+          width: Number.isFinite(rawWidth) ? Math.trunc(rawWidth) : 0,
+          height: Number.isFinite(rawHeight) ? Math.trunc(rawHeight) : 0,
+          fps: rawFps === 120 ? 120 : 60,
+          hiDPI: source.hiDPI !== false,
+          clients,
+        };
+      },
+      parseStrictInteger(value) {
+        if (typeof value === "number") {
+          return Number.isInteger(value) ? value : null;
+        }
+        if (typeof value === "string") {
+          const trimmed = value.trim();
+          if (!/^-?\d+$/.test(trimmed)) {
+            return null;
+          }
+          const parsed = Number(trimmed);
+          return Number.isSafeInteger(parsed) ? parsed : null;
+        }
+        return null;
+      },
+      isValidDisplayDimensions(width, height) {
+        if (width === null || height === null) {
+          return false;
+        }
+        if (width === 0 && height === 0) {
+          return true;
+        }
+        return (
+          width >= 640 &&
+          width <= 7680 &&
+          height >= 480 &&
+          height <= 4320 &&
+          width % 2 === 0 &&
+          height % 2 === 0 &&
+          width * height <= 16777216
+        );
+      },
+      validateAndBuildVirtualDisplayPayload() {
+        const cfg = this.virtualDisplayConfig || {};
+        const width = this.parseStrictInteger(cfg.width);
+        const height = this.parseStrictInteger(cfg.height);
+        if (!this.isValidDisplayDimensions(width, height)) {
+          return { error: this.$t("config.macos_display_err_dimensions") };
+        }
+
+        const fps = this.parseStrictInteger(cfg.fps);
+        if (fps !== 60 && fps !== 120) {
+          return { error: this.$t("config.macos_display_err_fps") };
+        }
+
+        const rawClients = Array.isArray(cfg.clients) ? cfg.clients : [];
+        if (rawClients.length > 128) {
+          return { error: this.$t("config.macos_display_err_client_limit") };
+        }
+
+        const encoder = new TextEncoder();
+        const seenNames = new Set();
+        const clients = [];
+        for (const entry of rawClients) {
+          const name = typeof entry?.name === "string" ? entry.name : "";
+          if (name.trim().length === 0 || encoder.encode(name).length > 128 || /[\x00-\x1F\x7F]/.test(name)) {
+            return { error: this.$t("config.macos_display_err_client_name") };
+          }
+          if (seenNames.has(name)) {
+            return { error: this.$t("config.macos_display_err_client_duplicate", { name }) };
+          }
+          seenNames.add(name);
+
+          const clientWidth = this.parseStrictInteger(entry?.width);
+          const clientHeight = this.parseStrictInteger(entry?.height);
+          if (!this.isValidDisplayDimensions(clientWidth, clientHeight)) {
+            return { error: this.$t("config.macos_display_err_client_dimensions", { name }) };
+          }
+
+          clients.push({
+            name,
+            width: clientWidth,
+            height: clientHeight,
+          });
+        }
+
+        return {
+          payload: {
+            enabled: Boolean(cfg.enabled),
+            disconnectPhysical: Boolean(cfg.disconnectPhysical),
+            width,
+            height,
+            fps,
+            hiDPI: Boolean(cfg.hiDPI),
+            clients,
+          },
+        };
+      },
+      async loadVirtualDisplayConfig() {
+        try {
+          const response = await apiFetch("./api/macos/display");
+          if (!response.ok) {
+            return;
+          }
+          const data = await response.json();
+          if (!data || typeof data !== "object" || data.error) {
+            return;
+          }
+
+          const normalized = this.normalizeVirtualDisplayConfig(data);
+          this._updatingVirtualDisplayFromApi = true;
+          this.virtualDisplayConfig = normalized;
+          this.virtualDisplaySavedSnapshot = JSON.stringify(normalized);
+          this.virtualDisplayAvailable = true;
+          this.virtualDisplayError = "";
+          this.$nextTick(() => {
+            this._updatingVirtualDisplayFromApi = false;
+          });
+
+          if (!this.tabs.some((tab) => tab.id === "virtual-display")) {
+            const avIndex = this.tabs.findIndex((tab) => tab.id === "av");
+            const virtualDisplayTab = {
+              id: "virtual-display",
+              nameKey: "config.category_virtual_display",
+              options: {},
+              searchOptions: [
+                { key: "macos_display_enabled", label: this.$t("config.macos_display_enabled") },
+                { key: "macos_display_disconnect_physical", label: this.$t("config.macos_display_disconnect_physical") },
+                { key: "macos_display_resolution_mode", label: this.$t("config.macos_display_resolution") },
+                { key: "macos_display_fps", label: this.$t("config.macos_display_fps") },
+                { key: "macos_display_hidpi", label: this.$t("config.macos_display_hidpi") },
+                { key: "macos_display_clients", label: this.$t("config.macos_display_clients") },
+              ],
+            };
+            if (avIndex >= 0) {
+              this.tabs.splice(avIndex + 1, 0, virtualDisplayTab);
+            } else {
+              this.tabs.push(virtualDisplayTab);
+            }
+          }
+
+          this.$nextTick(() => {
+            this.handleHash();
+          });
+        } catch (e) {
+          console.debug("Virtual display bridge not available:", e);
+        }
+      },
+      async saveVirtualDisplay() {
+        this.virtualDisplayError = "";
+        this.virtualDisplaySaved = false;
+
+        const { payload, error } = this.validateAndBuildVirtualDisplayPayload();
+        if (error) {
+          this.virtualDisplayError = error;
+          this.currentTab = "virtual-display";
+          return false;
+        }
+
+        this.virtualDisplaySaving = true;
+        try {
+          const response = await apiFetch("./api/macos/display", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+          });
+
+          let body = null;
+          try {
+            body = await response.json();
+          } catch (e) {
+            console.debug("saveVirtualDisplay: response body is not JSON", e);
+          }
+
+          if (!response.ok || !body || typeof body !== "object" || body.error) {
+            this.virtualDisplayError = (body && typeof body.error === "string" && body.error)
+              ? body.error
+              : this.$t("config.macos_display_save_failed");
+            this.currentTab = "virtual-display";
+            return false;
+          }
+
+          const normalized = this.normalizeVirtualDisplayConfig(body);
+          this._updatingVirtualDisplayFromApi = true;
+          this.virtualDisplayConfig = normalized;
+          this.virtualDisplaySavedSnapshot = JSON.stringify(normalized);
+          this.$nextTick(() => {
+            this._updatingVirtualDisplayFromApi = false;
+          });
+          this.virtualDisplaySaved = true;
+          return true;
+        } catch (e) {
+          this.virtualDisplayError = e?.message || this.$t("config.macos_display_save_failed");
+          this.currentTab = "virtual-display";
+          return false;
+        } finally {
+          this.virtualDisplaySaving = false;
+        }
+      },
       forceUpdate() {
         this.$forceUpdate()
       },
       serialize() {
         return JSON.parse(JSON.stringify(this.config));
       },
-      save() {
-        this.saved = false;
-        this.restarted = false;
-
+      buildConfigPayload() {
         // create a temp copy of this.config to use for the post request
         let config = this.serialize();
 
@@ -517,6 +787,31 @@
           });
         });
 
+        return config;
+      },
+      async save() {
+        this.saved = false;
+        this.restarted = false;
+        this.virtualDisplaySaved = false;
+        this.virtualDisplayError = "";
+
+        const onVirtualDisplayTab = this.currentTab === "virtual-display";
+        const shouldSaveVirtualDisplay = this.virtualDisplayAvailable && (onVirtualDisplayTab || this.isVirtualDisplayDirty);
+        const config = this.buildConfigPayload();
+        const configChanged = JSON.stringify(config) !== this.initialConfigJson;
+        const shouldSaveSunshineConfig = !onVirtualDisplayTab || configChanged;
+
+        if (shouldSaveVirtualDisplay) {
+          const virtualDisplayOk = await this.saveVirtualDisplay();
+          if (!virtualDisplayOk) {
+            return false;
+          }
+        }
+
+        if (!shouldSaveSunshineConfig) {
+          return true;
+        }
+
         return apiFetch("./api/config", {
           method: "POST",
           headers: {
@@ -525,6 +820,7 @@
           body: JSON.stringify(config),
         }).then((r) => {
           if (r.status === 200) {
+            this.initialConfigJson = JSON.stringify(config);
             this.saved = true
             return this.saved
           }
@@ -551,6 +847,39 @@
             });
           }
         });
+      },
+      handleHash() {
+        let hash = window.location.hash;
+        if (!hash) {
+          return;
+        }
+        // remove the # from the hash
+        let stripped_hash = hash.substring(1);
+
+        for (const tab of this.tabs) {
+          if (tab.id === stripped_hash) {
+            this.currentTab = tab.id;
+            return;
+          }
+
+          const keys = [
+            ...Object.keys(tab.options),
+            ...(Array.isArray(tab.searchOptions) ? tab.searchOptions.map(option => option.key) : []),
+          ];
+          for (const key of keys) {
+            if (key === stripped_hash) {
+              this.currentTab = tab.id;
+              // sleep for 2 seconds to allow the page to load
+              setTimeout(() => {
+                let element = document.getElementById(stripped_hash);
+                if (element) {
+                  window.location.hash = hash;
+                }
+              }, 2000);
+              return;
+            }
+          }
+        }
       },
       handleSearch() {
         // Clear all highlighting
@@ -615,42 +944,11 @@
       },
     },
     mounted() {
-      // Handle hashchange events
-      const handleHash = () => {
-        let hash = window.location.hash;
-        if (hash) {
-          // remove the # from the hash
-          let stripped_hash = hash.substring(1);
-
-          this.tabs.forEach(tab => {
-            Object.keys(tab.options).forEach(key => {
-              if (tab.id === stripped_hash || key === stripped_hash) {
-                this.currentTab = tab.id;
-              }
-              if (key === stripped_hash) {
-                // sleep for 2 seconds to allow the page to load
-                setTimeout(() => {
-                  let element = document.getElementById(stripped_hash);
-                  if (element) {
-                    window.location.hash = hash;
-                  }
-                }, 2000);
-              }
-
-              if (this.currentTab === tab.id) {
-                // stop looping
-                return true;
-              }
-            });
-          });
-        }
-      };
-
       // Call handleHash for the initial load
-      handleHash();
+      this.handleHash();
 
       // Add hashchange event listener
-      window.addEventListener("hashchange", handleHash);
+      window.addEventListener("hashchange", this.handleHash);
     },
   });
 

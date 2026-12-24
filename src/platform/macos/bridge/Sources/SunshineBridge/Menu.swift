@@ -12,6 +12,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var inputAccess: NSMenuItem!
     private var state = "idle"
     private var service: Service?
+    var activeService: Service? { service }
     private var guardian: Guardian?
     private var webPort = 0
     private var terminating = false
@@ -19,8 +20,9 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Install the single Sunshine status item on the host's AppKit event loop.
     func start(port: Int, videoReady: Bool) throws {
-        let server = try Service()
-        guardian = try Guardian()
+        let watcher = try Guardian()
+        guardian = watcher
+        let server = try Service(pulse: watcher.pulse)
         service = server
         self.webPort = port
         self.videoReady = videoReady
@@ -39,7 +41,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("单次恢复原布局（允许重连）", #selector(recover))
         add("客户端显示设置…", #selector(client))
         add("显示诊断…", #selector(diagnostics))
-        menu.addItem(withTitle: "SDR 60 Hz · 保留物理屏", action: nil, keyEquivalent: "")
+        add("虚拟显示器设置…", #selector(displaySettings))
         menu.addItem(.separator())
         captureAccess = add("录屏权限…", #selector(recording))
         inputAccess = add("键鼠控制权限…", #selector(accessibility))
@@ -93,6 +95,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openWeb() { openPage("") }
     @objc private func pair() { openPage("pin") }
     @objc private func apps() { openPage("apps") }
+    @objc private func displaySettings() { openPage("config#virtual-display") }
     @objc private func settings() { openPage("config") }
 
     private func privacy(_ pane: String) {
@@ -152,13 +155,13 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let prefs = try paths.readPreferences()
             let dialog = NSAlert()
             dialog.messageText = "按 Sunshine 配对名称设置"
-            dialog.informativeText = "下次首个连接时应用。留空的客户端沿用请求尺寸，缺少尺寸时为 3040 × 1904。"
+            dialog.informativeText = "下次首个连接时应用。没有覆盖的客户端使用虚拟显示器的默认设置。"
             let name = NSComboBox(frame: NSRect(x: 0, y: 42, width: 320, height: 26))
             name.placeholderString = "配对名称（区分大小写）"
             name.addItems(withObjectValues: prefs.clients.keys.sorted())
             let width = NSTextField(frame: NSRect(x: 0, y: 4, width: 90, height: 24))
             let height = NSTextField(frame: NSRect(x: 105, y: 4, width: 90, height: 24))
-            let text = NSTextField(labelWithString: "像素 · 2× · 60 Hz")
+            let text = NSTextField(labelWithString: "像素")
             text.frame = NSRect(x: 203, y: 6, width: 117, height: 20)
             width.stringValue = "3040"
             height.stringValue = "1904"
