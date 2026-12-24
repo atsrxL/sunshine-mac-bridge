@@ -16,7 +16,8 @@ option(BUILD_WERROR "Enable -Werror flag." OFF)
 # if this option is set, the build will exit after configuring special package configuration files
 option(SUNSHINE_CONFIGURE_ONLY "Configure special files only, then exit." OFF)
 
-option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." ON)
+include(CMakeDependentOption)
+cmake_dependent_option(SUNSHINE_ENABLE_TRAY "Enable system tray icon." ON "NOT SUNSHINE_MACOS_BRIDGE" OFF)
 
 if(WIN32)
     option(SUNSHINE_USE_STATIC_QT

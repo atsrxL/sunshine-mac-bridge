@@ -16,6 +16,8 @@
 #include "src/platform/common.h"
 #include "src/platform/macos/av_img_t.h"
 #include "src/platform/macos/av_video.h"
+#include "src/platform/macos/display_bridge.h"
+#include "src/platform/macos/sck_video.h"
 #include "src/platform/macos/misc.h"
 #include "src/platform/macos/nv12_zero_device.h"
 
@@ -48,6 +50,14 @@ namespace platf {
       return display_id;
     }
 
+    /// @brief Reject disconnected and mirrored outputs before accepting their frames.
+    bool bridge_display_ready(CGDirectDisplayID id) {
+      // CGDirectDisplayID can be reused after hot-unplug. Match the bridge descriptor too.
+      return id && id == display_bridge::target() && CGDisplayIsOnline(id) && CGDisplayIsActive(id) &&
+             !CGDisplayIsInMirrorSet(id) && CGDisplayVendorNumber(id) == 0x5344 &&
+             CGDisplayModelNumber(id) == 0x4247 && CGDisplaySerialNumber(id) == 0x53444201;
+    }
+
     OSType videotoolbox_pixel_format(const video::config_t &config) {
       const auto colorspace {video::colorspace_from_client_config(config, false)};
       return colorspace.bit_depth == 10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
@@ -58,6 +68,7 @@ namespace platf {
    * @brief macOS display capture source and image buffers.
    */
   struct av_display_t: public display_t {
+    bool bridged {};  ///< This capture object is pinned to the bridge output.
     AVVideo *av_capture {};  ///< AV capture.
     CGDirectDisplayID display_id {};  ///< Display ID.
     std::unique_ptr<display_device::DisplayPowerGuardInterface> display_power_guard;  ///< Display power guard.
@@ -66,8 +77,38 @@ namespace platf {
       [av_capture release];
     }
 
+    /// @brief Run the selected source to completion without exposing caller state to late SCK completions.
+    bool read_frames(FrameCallbackBlock frame) {
+      if (bridged) {
+        return [(SDBScreenVideo *) av_capture readFrames:frame
+                                              whileValid:^bool {
+                                                return bridge_display_ready(display_id);
+                                              }];
+      }
+      auto signal = [av_capture capture:frame];
+      if (!signal) {
+        return false;
+      }
+      dispatch_semaphore_wait(signal, DISPATCH_TIME_FOREVER);
+      return true;
+    }
+
     capture_e capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) override {
-      auto signal = [av_capture capture:^(CMSampleBufferRef sampleBuffer) {
+      if (display_bridge::enabled() && !bridged) {
+        return capture_e::error;
+      }
+      __block bool first_frame = true;
+      const bool ok = read_frames(^(CMSampleBufferRef sampleBuffer) {
+        if (!sampleBuffer) {
+          // VideoToolbox uses the parallel capture queue. Poll its lifecycle without enqueuing a frame.
+          return push_captured_image_cb(nullptr, false);
+        }
+        if (bridged && first_frame) {
+          BOOST_LOG(info) << "Display bridge first capture frame, display " << display_id
+                          << " (ScreenCaptureKit 420v " << CVPixelBufferGetWidth(CMSampleBufferGetImageBuffer(sampleBuffer))
+                          << 'x' << CVPixelBufferGetHeight(CMSampleBufferGetImageBuffer(sampleBuffer)) << ')';
+          first_frame = false;
+        }
         auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
         auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
 
@@ -103,12 +144,8 @@ namespace platf {
         }
 
         return true;
-      }];
-
-      // FIXME: We should time out if an image isn't returned for a while
-      dispatch_semaphore_wait(signal, DISPATCH_TIME_FOREVER);
-
-      return capture_e::ok;
+      });
+      return ok ? capture_e::ok : capture_e::error;
     }
 
     /**
@@ -127,6 +164,9 @@ namespace platf {
      * @return Constructed AVCodec encode device object.
      */
     std::unique_ptr<avcodec_encode_device_t> make_avcodec_encode_device(pix_fmt_e pix_fmt) override {
+      if (bridged && pix_fmt != pix_fmt_e::nv12) {
+        return nullptr;
+      }
       if (pix_fmt == pix_fmt_e::yuv420p) {
         av_capture.pixelFormat = kCVPixelFormatType_32BGRA;
 
@@ -157,7 +197,7 @@ namespace platf {
         return 1;
       }
 
-      auto signal = [av_capture capture:^(CMSampleBufferRef sampleBuffer) {
+      const bool ok = read_frames(^(CMSampleBufferRef sampleBuffer) {
         auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
         auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
 
@@ -182,11 +222,8 @@ namespace platf {
 
         // returning false here stops capture backend
         return false;
-      }];
-
-      dispatch_semaphore_wait(signal, DISPATCH_TIME_FOREVER);
-
-      return 0;
+      });
+      return ok ? 0 : 1;
     }
 
     /**
@@ -220,10 +257,20 @@ namespace platf {
       return nullptr;
     }
 
+    const bool bridged = display_bridge::enabled() && !display_bridge::startup_probe_active();
+    if (bridged && hwdevice_type != platf::mem_type_e::videotoolbox) {
+      return nullptr;
+    }
+    const auto target = bridged ? display_bridge::target() : 0;
+    if (bridged && !bridge_display_ready(target)) {
+      BOOST_LOG(error) << "Display bridge target unavailable: " << target;
+      return nullptr;
+    }
     auto display = std::make_shared<av_display_t>();
+    display->bridged = bridged;
 
     BOOST_LOG(debug) << "Waking display for capture selector ["sv << display_name << ']';
-    if (!display_device::wake_display(display_name, 1s)) {
+    if (!bridged && !display_device::wake_display(display_name, 1s)) {
       BOOST_LOG(debug) << "Display wake attempt did not expose the requested display ["sv << display_name << ']';
     }
 
@@ -234,15 +281,18 @@ namespace platf {
       BOOST_LOG(debug) << "Unable to create display sleep prevention assertion"sv;
     }
 
-    // Default to main display
-    display->display_id = CGMainDisplayID();
-
-    if (const auto configured_display_id {parse_display_id(display_name)}) {
+    // An enabled bridge is authoritative for every session probe and capture.
+    if (bridged) {
+      display->display_id = target;
+    } else if (const auto configured_display_id {parse_display_id(display_name)}) {
       display->display_id = *configured_display_id;
-    } else if (!display_name.empty()) {
-      BOOST_LOG(warning) << "Configured display ["sv << display_name
-                         << "] is not a valid macOS capture display id. Falling back to main display ["sv
-                         << display->display_id << "]."sv;
+    } else {
+      display->display_id = CGMainDisplayID();
+      if (!display_name.empty()) {
+        BOOST_LOG(warning) << "Configured display ["sv << display_name
+                           << "] is not a valid macOS capture display id. Falling back to main display ["sv
+                           << display->display_id << "]."sv;
+      }
     }
 
     // Print all displays available with their names and ids
@@ -258,7 +308,13 @@ namespace platf {
 
     BOOST_LOG(info) << "Configuring selected display ("sv << display->display_id << ") to stream"sv;
 
-    display->av_capture = [[AVVideo alloc] initWithDisplay:display->display_id frameRate:config.framerate];
+    if (bridged) {
+      if (@available(macOS 12.3, *)) {
+        display->av_capture = [[SDBScreenVideo alloc] initWithDisplay:target frameRate:config.framerate];
+      }
+    } else {
+      display->av_capture = [[AVVideo alloc] initWithDisplay:display->display_id frameRate:config.framerate];
+    }
 
     if (!display->av_capture) {
       BOOST_LOG(error) << "Video setup failed."sv;

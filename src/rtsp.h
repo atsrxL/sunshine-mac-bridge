@@ -9,6 +9,9 @@
 
 // local includes
 #include "crypto.h"
+#ifdef __APPLE__
+  #include "platform/macos/display_bridge.h"
+#endif
 #include "thread_safe.h"
 
 namespace rtsp_stream {
@@ -18,6 +21,9 @@ namespace rtsp_stream {
    * @brief RTSP launch session state shared with stream setup.
    */
   struct launch_session_t {
+#ifdef __APPLE__
+    std::unique_ptr<display_bridge::lease> bridge;  ///< Pending claim transferred once at RTSP admission.
+#endif
     uint32_t id;  ///< RTSP launch-session identifier assigned before stream startup.
 
     crypto::aes_t gcm_key;  ///< AES-GCM key negotiated for encrypted RTSP messages.
@@ -58,6 +64,11 @@ namespace rtsp_stream {
    * @param launch_session_id The ID of the session to clear.
    */
   void launch_session_clear(uint32_t launch_session_id);
+
+#ifdef __APPLE__
+  /// @brief Whether the single RTSP handshake slot is occupied.
+  bool launch_pending();
+#endif
 
   /**
    * @brief Get the number of active sessions.

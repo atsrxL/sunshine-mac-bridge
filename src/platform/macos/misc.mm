@@ -32,6 +32,9 @@
 
 // local includes
 #include "misc.h"
+#if defined(SUNSHINE_MACOS_BRIDGE)
+  #include "display_bridge.h"
+#endif
 #include "src/entry_handler.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -108,6 +111,12 @@ namespace platf {
       homedir = getpwuid(geteuid())->pw_dir;
     }
 
+#if defined(SUNSHINE_MACOS_BRIDGE)
+    // Retain existing pairings without changing HOME for child applications.
+    if (display_bridge::enabled()) {
+      return fs::path {homedir} / ".sunshine-display-bridge/host/.config/sunshine"sv;
+    }
+#endif
     return fs::path {homedir} / ".config/sunshine"sv;
   }
 

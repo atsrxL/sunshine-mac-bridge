@@ -13,7 +13,10 @@
 
 // platform includes
 #ifdef __APPLE__
+  #include "platform/macos/display_bridge.h"
+
   #include <mach-o/dyld.h>
+  #include <sys/stat.h>
 #endif
 #ifdef __linux__
   #include "platform/linux/graphics.h"
@@ -159,6 +162,14 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
   run_loop = tray_is_enabled && config::sunshine.system_tray;  // On Windows, tray runs in separate thread, so no main loop needed for tray
 #endif
 
+#ifdef __APPLE__
+  if (!run_loop && display_bridge::enabled()) {
+    display_bridge::run_event_loop([&]() {
+      return shutdown_event->peek();
+    });
+    return;
+  }
+#endif
   if (!run_loop) {
     BOOST_LOG(info) << "No main thread features enabled, skipping event loop"sv;
     // Wait for shutdown
@@ -182,6 +193,14 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
  * @return Process or platform callback exit code.
  */
 int main(int argc, char *argv[]) {
+#if defined(SUNSHINE_MACOS_BRIDGE)
+  if (display_bridge::enabled()) {
+    umask(0077);
+    if (const auto code = sdb_control(); code >= 0) {
+      return code;
+    }
+  }
+#endif
 #ifdef __linux__
   const bool privileged_execution = getauxval(AT_SECURE) != 0 || platf::has_elevated_privileges(true);
   if (privileged_execution && !platf::sanitize_process_environment()) {
@@ -458,9 +477,27 @@ int main(int argc, char *argv[]) {
     BOOST_LOG(warning) << "No gamepad input is available"sv;
   }
 
-  if (video::probe_encoders()) {
+#ifdef __APPLE__
+  const int probe_error = display_bridge::probe_at_startup(video::probe_encoders);
+#else
+  const int probe_error = video::probe_encoders();
+#endif
+  if (probe_error) {
     BOOST_LOG(error) << "Video failed to find working encoder"sv;
   }
+
+#if defined(SUNSHINE_MACOS_BRIDGE)
+  const bool integrated = display_bridge::enabled();
+  if (integrated && sdb_start(config::sunshine.port + confighttp::PORT_HTTPS, !probe_error) != 0) {
+    BOOST_LOG(fatal) << "Cannot start the integrated display bridge. Check for an existing instance or a pending recovery."sv;
+    return 1;
+  }
+  auto bridge_guard = util::fail_guard([integrated]() {
+    if (integrated) {
+      sdb_stop();
+    }
+  });
+#endif
 
   if (http::init()) {
     BOOST_LOG(fatal) << "HTTP interface failed to initialize"sv;

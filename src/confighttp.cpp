@@ -2388,6 +2388,11 @@ namespace confighttp {
 
     server.config.reuse_address = true;
     server.config.address = net::get_bind_address(address_family);
+#ifdef __APPLE__
+    if (display_bridge::enabled()) {
+      server.config.address = "127.0.0.1";
+    }
+#endif
     server.config.port = port_https;
 
     const auto display_addr = net::get_bind_address_url_host();

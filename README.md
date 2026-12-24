@@ -1,3 +1,18 @@
+# Sunshine for macOS · Virtual Display Mod
+
+This unofficial fork of [SunshineStream/Sunshine](https://github.com/SunshineStream/Sunshine)
+bundles the virtual display manager, menu bar and streaming host in **one Sunshine.app**.
+On launch or resume, the host verifies a temporary 2× HiDPI display before it starts streaming.
+The original display stays connected and its layout is restored after the last stream ends.
+
+**[Build, install and recover · 中文使用说明](docs/macos-display-bridge.md)**
+· Apple Silicon · macOS 15+ · SDR at 60 Hz · one active, unmirrored display before connecting.
+
+Build this mod with `scripts/build-macos-mod.sh` on the `macos-display-bridge` branch.
+The badges, downloads and installation links below refer to upstream Sunshine.
+
+---
+
 <div align="center">
   <img
     src="sunshine.svg"

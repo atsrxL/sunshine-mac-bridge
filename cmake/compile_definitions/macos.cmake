@@ -26,6 +26,7 @@ if(NOT BOOST_USE_STATIC AND NOT FETCH_CONTENT_BOOST_USED)
 endif()
 
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
+        "-weak_framework ScreenCaptureKit"
         ${APP_KIT_LIBRARY}
         ${APP_SERVICES_LIBRARY}
         ${AUDIO_TOOLBOX_LIBRARY}
@@ -38,10 +39,17 @@ list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${IOKIT_LIBRARY}
         ${VIDEO_TOOLBOX_LIBRARY})
 
+if(SUNSHINE_MACOS_BRIDGE)
+    include("${CMAKE_CURRENT_LIST_DIR}/../dependencies/macos_bridge.cmake")
+    list(APPEND SUNSHINE_EXTERNAL_LIBRARIES sunshine_bridge)
+endif()
+
 set(APPLE_PLIST_TEMPLATE "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/build/Info.plist.in")
 set(APPLE_PLIST_FILE "${CMAKE_BINARY_DIR}/Info.plist")
 set(APPLE_ENTITLEMENTS_FILE "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/entitlements.plist")
 configure_file("${APPLE_PLIST_TEMPLATE}" "${APPLE_PLIST_FILE}" @ONLY)
+
+set_source_files_properties("${CMAKE_SOURCE_DIR}/src/platform/macos/sck_video.m" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/av_audio.h"
@@ -49,6 +57,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/platform/macos/av_img_t.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/av_video.h"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/av_video.m"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/sck_video.m"
+        "${CMAKE_SOURCE_DIR}/src/platform/macos/display_bridge.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/display.mm"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/input.cpp"
         "${CMAKE_SOURCE_DIR}/src/platform/macos/microphone.mm"

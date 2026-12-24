@@ -593,18 +593,39 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+#ifdef __APPLE__
+      std::unique_lock pending_lock(pending_mutex, std::defer_lock);
+      if (display_bridge::enabled()) {
+        pending_lock.lock();
+      }
+#endif
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
         return;
       }
 
       // Raise the new launch session to prepare for the RTSP handshake
+      const auto id = launch_session->id;
       launch_event.raise(std::move(launch_session));
 
       // Arm the timer to expire this launch session if the client times out
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
+      raised_timer.async_wait([this, id](const boost::system::error_code &ec) {
         if (!ec) {
+          // A completion already queued for a canceled timer can run after a new raise.
+#ifdef __APPLE__
+          std::unique_lock pending_lock(pending_mutex, std::defer_lock);
+          if (display_bridge::enabled()) {
+            pending_lock.lock();
+            const auto pending = launch_event.view(0s);
+            if (!pending || pending->id != id) {
+              return;
+            }
+            pending->bridge.reset();
+          }
+#else
+          (void) id;
+#endif
           auto discarded = launch_event.pop(0s);
           if (discarded) {
             BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
@@ -618,6 +639,12 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+#ifdef __APPLE__
+      std::unique_lock pending_lock(pending_mutex, std::defer_lock);
+      if (display_bridge::enabled()) {
+        pending_lock.lock();
+      }
+#endif
       // We currently only support a single pending RTSP session,
       // so the ID should always match the one for that session.
       auto launch_session = launch_event.view(0s);
@@ -626,6 +653,9 @@ namespace rtsp_stream {
           BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
         } else {
           raised_timer.cancel();
+#ifdef __APPLE__
+          launch_session->bridge.reset();
+#endif
           launch_event.pop();
         }
       }
@@ -639,6 +669,20 @@ namespace rtsp_stream {
       auto lg = _session_slots.lock();
       return (int) _session_slots->size();
     }
+
+#ifdef __APPLE__
+    std::mutex pending_mutex;  ///< Protect the timer, handshake claim and pop as one operation.
+
+    /// @brief Atomically revoke a pending claim, including sockets that already accepted it.
+    void discard_pending(std::string_view cert = {}, const launch_session_t *denied = nullptr) {
+      std::lock_guard lock(pending_mutex);
+      auto pending = launch_event.view(0s);
+      if (pending && (!denied || (denied == pending.get() && pending->bridge)) && (cert.empty() || pending->client_cert == cert)) {
+        raised_timer.cancel();
+        launch_event.pop()->bridge.reset();
+      }
+    }
+#endif
 
     safe::event_t<std::shared_ptr<launch_session_t>> launch_event;  ///< Launch event.
 
@@ -720,6 +764,12 @@ namespace rtsp_stream {
      * @brief Stop the RTSP server.
      */
     void stop() {
+#ifdef __APPLE__
+      auto admission = display_bridge::admission_lock();
+      if (admission.owns_lock()) {
+        discard_pending();
+      }
+#endif
       acceptor.close();
       io_context.stop();
       clear();
@@ -757,7 +807,19 @@ namespace rtsp_stream {
     return server.session_count();
   }
 
+#ifdef __APPLE__
+  bool launch_pending() {
+    return static_cast<bool>(server.launch_event.view(0s));
+  }
+#endif
+
   void terminate_sessions() {
+#ifdef __APPLE__
+    auto admission = display_bridge::admission_lock();
+    if (admission.owns_lock()) {
+      server.discard_pending();
+    }
+#endif
     server.clear(true);
     input::terminate_gamepads();
   }
@@ -766,6 +828,12 @@ namespace rtsp_stream {
    * @brief Terminate active sessions associated with a client certificate.
    */
   void terminate_sessions_by_cert(std::string_view cert) {
+#ifdef __APPLE__
+    auto admission = display_bridge::admission_lock();
+    if (admission.owns_lock()) {
+      server.discard_pending(cert);
+    }
+#endif
     server.clear_by_cert(cert);
     input::terminate_gamepads(cert);
   }
@@ -1072,6 +1140,13 @@ namespace rtsp_stream {
    * @param req Parsed RTSP request being handled.
    */
   void cmd_announce(rtsp_server_t *server, tcp::socket &sock, launch_session_t &session, msg_t &&req) {
+#ifdef __APPLE__
+    auto rejected = util::fail_guard([&] {
+      if (display_bridge::enabled()) {
+        server->discard_pending({}, &session);
+      }
+    });
+#endif
     OPTION_ITEM option {};
 
     // I know these string literals will not be modified
@@ -1299,13 +1374,35 @@ namespace rtsp_stream {
       return;
     }
 
+#ifdef __APPLE__
+    auto admission = display_bridge::admission_lock();
+    std::unique_lock pending_lock(server->pending_mutex, std::defer_lock);
+    if (admission.owns_lock()) {
+      pending_lock.lock();
+      if (!session.bridge || !session.bridge->confirm()) {
+        respond(sock, session, &option, 503, "Display bridge session unavailable", req->sequenceNumber, {});
+        return;
+      }
+    }
+#endif
     auto stream_session = stream::session::alloc(config, session);
+#ifdef __APPLE__
+    if (pending_lock.owns_lock()) {
+      pending_lock.unlock();
+    }
+    rejected.disable();
+#endif
     server->insert(stream_session);
 
     if (stream::session::start(*stream_session, sock.remote_endpoint().address().to_string())) {
       BOOST_LOG(error) << "Failed to start a streaming session"sv;
 
       server->remove(stream_session);
+#ifdef __APPLE__
+      if (display_bridge::enabled()) {
+        server->session_clear(session.id);
+      }
+#endif
       respond(sock, session, &option, 500, "Internal Server Error", req->sequenceNumber, {});
       return;
     }

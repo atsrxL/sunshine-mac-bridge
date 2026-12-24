@@ -550,6 +550,9 @@ namespace stream {
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
+#ifdef __APPLE__
+    std::unique_ptr<display_bridge::lease> bridge;  ///< Claim held until the video worker stops.
+#endif
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
     std::string input_session_id;  ///< Stable client identity used to retain input devices across resume.
@@ -2228,6 +2231,13 @@ namespace stream {
 
       BOOST_LOG(debug) << "Waiting for video to end..."sv;
       session.videoThread.join();
+#ifdef __APPLE__
+      // Audio teardown can block after capture has already stopped.
+      if (session.bridge) {
+        rtsp_stream::launch_session_clear(session.launch_session_id);
+        session.bridge.reset();
+      }
+#endif
       BOOST_LOG(debug) << "Waiting for audio to end..."sv;
       session.audioThread.join();
       BOOST_LOG(debug) << "Waiting for control to end..."sv;
@@ -2313,6 +2323,9 @@ namespace stream {
       auto mail = std::make_shared<safe::mail_raw_t>();
 
       session->shutdown_event = mail->event<bool>(mail::shutdown);
+#ifdef __APPLE__
+      session->bridge = std::move(launch_session.bridge);
+#endif
       session->launch_session_id = launch_session.id;
       session->client_cert = launch_session.client_cert;
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;

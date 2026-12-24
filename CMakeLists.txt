@@ -5,6 +5,15 @@ cmake_minimum_required(VERSION 3.24)
 # `third-party/libvirtualhid` requires 3.24
 # todo - set this conditionally
 
+option(SUNSHINE_MACOS_BRIDGE "Build the native Apple Silicon display bridge into Sunshine" OFF)
+if(SUNSHINE_MACOS_BRIDGE)
+    if(NOT CMAKE_HOST_APPLE)
+        message(FATAL_ERROR "SUNSHINE_MACOS_BRIDGE requires the macOS SDK and SwiftPM")
+    endif()
+    set(CMAKE_OSX_ARCHITECTURES arm64)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 15.0)
+endif()
+
 project(Sunshine VERSION 0.0.0
         DESCRIPTION "Self-hosted game stream host for Moonlight"
         HOMEPAGE_URL "https://app.lizardbyte.dev/Sunshine")
@@ -22,7 +31,11 @@ endif()
 
 set(PROJECT_LICENSE "GPL-3.0-only")
 
-set(PROJECT_FQDN "dev.lizardbyte.app.Sunshine")
+if(SUNSHINE_MACOS_BRIDGE)
+    set(PROJECT_FQDN "local.sunshine.DisplayBridge.Host")
+else()
+    set(PROJECT_FQDN "dev.lizardbyte.app.Sunshine")
+endif()
 
 set(PROJECT_BRIEF_DESCRIPTION "GameStream host for Moonlight")  # must be <= 35 characters
 

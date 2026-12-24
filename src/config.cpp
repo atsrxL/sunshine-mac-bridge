@@ -21,6 +21,9 @@
 
 // local includes
 #include "config.h"
+#if defined(SUNSHINE_MACOS_BRIDGE)
+  #include "platform/macos/display_bridge.h"
+#endif
 #include "entry_handler.h"
 #include "file_handler.h"
 #include "logging.h"
@@ -2024,6 +2027,17 @@ namespace config {
 
       // Read config file
       auto vars = parse_config(file_handler::read_file(sunshine.config_file.c_str()));
+
+#if defined(SUNSHINE_MACOS_BRIDGE)
+      if (display_bridge::enabled()) {
+        // The display bridge supplies NV12 directly to VideoToolbox. Respect
+        // explicit profile and command-line settings over first-run defaults.
+        vars.try_emplace("encoder", "videotoolbox");
+        vars.try_emplace("vt_software", "disabled");
+        vars.try_emplace("max_bitrate", "10000");
+        vars.try_emplace("origin_web_ui_allowed", "pc");
+      }
+#endif
 
       for (auto &[name, value] : cmd_vars) {
         vars.insert_or_assign(std::move(name), std::move(value));

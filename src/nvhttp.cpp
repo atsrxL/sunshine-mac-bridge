@@ -7,6 +7,7 @@
 
 // standard includes
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <format>
@@ -475,21 +476,41 @@ namespace nvhttp {
     std::copy(rikey.cbegin(), rikey.cend(), std::back_inserter(launch_session->gcm_key));
 
     launch_session->host_audio = host_audio;
-    std::stringstream mode = std::stringstream(get_arg(args, "mode", "0x0x0"));
-    // Split mode by the char "x", to populate width/height/fps
-    int x = 0;
-    std::string segment;
-    while (std::getline(mode, segment, 'x')) {
-      if (x == 0) {
-        launch_session->width = atoi(segment.c_str());
+#ifdef __APPLE__
+    if (display_bridge::enabled()) {
+      const auto raw = get_arg(args, "mode", "0x0x0");
+      std::string_view rest(raw);
+      for (auto *field : {&launch_session->width, &launch_session->height, &launch_session->fps}) {
+        const auto end = rest.data() + rest.size();
+        const auto [next, ec] = std::from_chars(rest.data(), end, *field);
+        const bool last = field == &launch_session->fps;
+        if (ec != std::errc {} || *field < 0 || (last ? next != end : (next == end || *next != 'x'))) {
+          launch_session->fps = -1;
+          break;
+        }
+        if (!last) {
+          rest.remove_prefix(next - rest.data() + 1);
+        }
       }
-      if (x == 1) {
-        launch_session->height = atoi(segment.c_str());
+    } else
+#endif
+    {
+      std::stringstream mode = std::stringstream(get_arg(args, "mode", "0x0x0"));
+      // Split mode by the char "x", to populate width/height/fps
+      int x = 0;
+      std::string segment;
+      while (std::getline(mode, segment, 'x')) {
+        if (x == 0) {
+          launch_session->width = atoi(segment.c_str());
+        }
+        if (x == 1) {
+          launch_session->height = atoi(segment.c_str());
+        }
+        if (x == 2) {
+          launch_session->fps = atoi(segment.c_str());
+        }
+        x++;
       }
-      if (x == 2) {
-        launch_session->fps = atoi(segment.c_str());
-      }
-      x++;
     }
     launch_session->unique_id = (get_arg(args, "uniqueid", "unknown"));
     launch_session->appid = (int) util::from_view(get_arg(args, "appid", "unknown"));
@@ -1321,6 +1342,35 @@ namespace nvhttp {
     }
   }
 
+#ifdef __APPLE__
+  /// @brief Reserve the generation before any encoder probe or application launch.
+  bool prepare_bridge(rtsp_stream::launch_session_t &session, pt::ptree &tree, const char *result_key, const req_https_t &request) {
+    if (!display_bridge::enabled()) {
+      return true;
+    }
+    const auto reject = [&](int code, const char *reason) {
+      tree.put(result_key, 0);
+      tree.put("root.<xmlattr>.status_code", code);
+      tree.put("root.<xmlattr>.status_message", reason);
+      return false;
+    };
+    if (!session.rtsp_cipher && net::encryption_mode_for_address(request->remote_endpoint().address()) == config::ENCRYPTION_MODE_MANDATORY) {
+      return reject(403, "Encryption is mandatory for this host but unsupported by the client");
+    }
+    if (rtsp_stream::launch_pending()) {
+      return reject(503, "Another RTSP handshake is pending");
+    }
+    const auto started = std::chrono::steady_clock::now();
+    session.bridge = display_bridge::lease::acquire(session.width, session.height, session.fps, session.enable_hdr, session.client_name);
+    if (!session.bridge) {
+      return reject(503, "Display bridge preparation failed");
+    }
+    BOOST_LOG(info) << "Display bridge ready for session " << session.id << ", display " << display_bridge::target()
+                    << ", elapsed ms " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    return true;
+  }
+#endif
+
   /**
    * @brief Launch the requested application for a GameStream session.
    *
@@ -1329,6 +1379,9 @@ namespace nvhttp {
    * @param request HTTP request data from the client.
    */
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
+#ifdef __APPLE__
+    auto admission = display_bridge::admission_lock();
+#endif
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1376,8 +1429,23 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args);
+    bool no_active_sessions = rtsp_stream::session_count() == 0;
+#ifdef __APPLE__
+    if (display_bridge::enabled() && appid > 0 && std::ranges::none_of(proc::proc.get_apps(), [&](const auto &app) {
+          return app.id == std::to_string(appid);
+        })) {
+      tree.put("root.gamesession", 0);
+      tree.put("root.<xmlattr>.status_code", 404);
+      tree.put("root.<xmlattr>.status_message", "Unknown application");
+      return;
+    }
+    if (!prepare_bridge(*launch_session, tree, "root.gamesession", request)) {
+      return;
+    }
+    no_active_sessions |= launch_session->bridge && launch_session->bridge->prepared;
+#endif
 
-    if (rtsp_stream::session_count() == 0) {
+    if (no_active_sessions) {
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
 
@@ -1447,6 +1515,9 @@ namespace nvhttp {
    * @param request HTTP request data from the client.
    */
   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
+#ifdef __APPLE__
+    auto admission = display_bridge::admission_lock();
+#endif
     print_req<SunshineHTTPS>(request);
 
     pt::ptree tree;
@@ -1486,11 +1557,17 @@ namespace nvhttp {
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
-    const bool no_active_sessions {rtsp_stream::session_count() == 0};
+    bool no_active_sessions {rtsp_stream::session_count() == 0};
     if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     const auto launch_session = make_launch_session(host_audio, args);
+#ifdef __APPLE__
+    if (!prepare_bridge(*launch_session, tree, "root.resume", request)) {
+      return;
+    }
+    no_active_sessions |= launch_session->bridge && launch_session->bridge->prepared;
+#endif
 
     if (no_active_sessions) {
       // We want to prepare display only if there are no active sessions at

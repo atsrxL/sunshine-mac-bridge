@@ -87,12 +87,32 @@ if (NPM_OFFLINE)
     set(NPM_INSTALL_FLAGS "${NPM_INSTALL_FLAGS} --offline")
 endif()
 
+set(_web_ui_dir "${CMAKE_SOURCE_DIR}")
+if(SUNSHINE_MACOS_BRIDGE)
+    # Keep npm dependencies and generated files out of the shared source checkout.
+    set(_web_ui_dir "${CMAKE_BINARY_DIR}/web-ui-source")
+    set(NPM_SOURCE_ASSETS_DIR "${_web_ui_dir}/src_assets")
+    set(_web_source "${SUNSHINE_SOURCE_ASSETS_DIR}/common/assets/web")
+    set(_web_copy "${NPM_SOURCE_ASSETS_DIR}/common/assets/web")
+    file(MAKE_DIRECTORY "${_web_copy}")
+    add_custom_target(stage-web-ui
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${CMAKE_SOURCE_DIR}/package.json" "${CMAKE_SOURCE_DIR}/package-lock.json"
+                "${CMAKE_SOURCE_DIR}/vite.config.js" "${_web_ui_dir}"
+        COMMAND /usr/bin/rsync -a --delete "${_web_source}/" "${_web_copy}/"
+        VERBATIM)
+endif()
+
 add_custom_target(web-ui ALL
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        WORKING_DIRECTORY "${_web_ui_dir}"
         COMMENT "Installing NPM Dependencies and Building the Web UI"
         COMMAND "${CMAKE_COMMAND}" -E env "${NPM_PATH}" ${NPM_COMMAND} "${NPM}" ci ${NPM_INSTALL_FLAGS}
         COMMAND "${CMAKE_COMMAND}" -E env "${NPM_PATH}" "SUNSHINE_BUILD_HOMEBREW=${NPM_BUILD_HOMEBREW}" "SUNSHINE_SOURCE_ASSETS_DIR=${NPM_SOURCE_ASSETS_DIR}" "SUNSHINE_ASSETS_DIR=${NPM_ASSETS_DIR}" ${NPM_COMMAND} "${NPM}" run build  # cmake-lint: disable=C0301
         VERBATIM)
+
+if(SUNSHINE_MACOS_BRIDGE)
+    add_dependencies(web-ui stage-web-ui)
+endif()
 
 # docs
 if(BUILD_DOCS)
