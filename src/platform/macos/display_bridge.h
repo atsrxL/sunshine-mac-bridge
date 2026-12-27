@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <utility>
 
 #if defined(SUNSHINE_MACOS_BRIDGE)
 extern "C" {
@@ -18,8 +19,9 @@ extern "C" {
   /// @brief Start the linked Swift display service and status item on the main thread.
   /// @param web_port Local HTTPS management port.
   /// @param video_ready Nonzero if the initial encoder probe succeeded.
+  /// @param takeover Queue RTSP cleanup for the supplied bridge generation.
   /// @return Zero when both service and menu are running.
-  int32_t sdb_start(int32_t web_port, int32_t video_ready);
+  int32_t sdb_start(int32_t web_port, int32_t video_ready, void (*takeover)(const char *));
   /// @brief Restore the display before exiting the host process.
   void sdb_stop();
 }
@@ -38,6 +40,7 @@ namespace display_bridge {
     /// @brief Restore the display when the last claim ends.
     ~lease();
 
+    const uint64_t resize_token;  ///< Stable first-owner identity, zero for joining clients.
     const bool prepared;  ///< This claim created a new generation and needs an encoder probe.
 
     /**
@@ -46,7 +49,7 @@ namespace display_bridge {
      * @param height Negotiated video height in pixels.
      * @param fps Negotiated frames per second.
      * @param hdr Whether the stream requests ten-bit video.
-     * @return True if the bridge still owns the display and the stream matches.
+     * @return True if the bridge still owns the display and the selected mode is verified.
      */
     bool confirm(int width, int height, int fps, bool hdr) const;
 
@@ -60,8 +63,9 @@ namespace display_bridge {
     static std::unique_ptr<lease> acquire(int width, int height, int fps, bool hdr, std::string_view client);
 
   private:
-    explicit lease(bool prepared):
-        prepared(prepared) {}
+    explicit lease(uint64_t token):
+        resize_token(token),
+        prepared(token != 0) {}
   };
 
   /// @brief Run the upstream capability probe before network listeners start.
@@ -81,7 +85,57 @@ namespace display_bridge {
   /// @return A held lock in bridge mode, an unlocked guard otherwise.
   std::unique_lock<std::mutex> admission_lock();
 
+  /// @brief Result of reconciling local bridge state with live macOS display changes.
+  enum class sync_status_e {
+    invalid,  ///< Display ownership or layout verification failed.
+    unchanged,  ///< Display remains valid at the same mode generation.
+    reinit,  ///< Display remains valid and moved to a newer verified mode.
+  };
+
   /// @brief Get the exact display ID for probing and capture, or zero when unprepared.
   /// @return The prepared display identifier or zero.
   uint32_t target();
+
+  /**
+   * @brief Return the physical receiver approved for this virtual source.
+   * @return The mirrored panel ID, or zero for a standalone virtual display.
+   */
+  uint32_t mirror_sink();
+
+  /// @brief Check a deferred RTSP stop against the exact live bridge generation.
+  /// @param generation Generation supplied by the integrated Swift service.
+  /// @return Whether this generation still owns the current display.
+  bool owns_generation(std::string_view generation);
+
+  /// @brief Dynamically reconfigure the active virtual display when a single client owns the lease.
+  /// @param token Resize authority copied from the requesting session.
+  /// @param width Requested pixel width.
+  /// @param height Requested pixel height.
+  /// @return True when the request was verified, including a fixed mode that stays unchanged.
+  bool reconfigure(uint64_t token, int width, int height);
+
+  /// @brief Reconcile local bridge state with bridge-initiated or external virtual display mode changes.
+  /// @param expected_generation Capture loop's last observed mode generation.
+  /// @return Whether the capture loop should reinitialize, continue, or fail closed.
+  sync_status_e sync_mode(uint64_t expected_generation);
+
+  /// @brief Wait for any in-flight bridge display reconfiguration to finish.
+  void wait_for_reconfigure();
+
+  /// @brief Return the monotonic mode revision for the prepared display.
+  /// @return Mode generation counter incremented on each verified prepare or resize.
+  uint64_t mode_generation();
+
+  /// @brief Return the CoreGraphics reconfiguration sequence number observed for the active display.
+  /// @return Monotonic counter incremented when WindowServer notifies a display change.
+  uint64_t cg_reconfig_seq();
+
+  /// @brief Return the active negotiated or dynamically reconfigured video dimensions.
+  /// @return Active pixel width and height, or `{0, 0}` when unprepared.
+  std::pair<int, int> video_size();
+
+  /// @brief Check resize eligibility without blocking the ENet thread on display IPC.
+  /// @param token Immutable claim identity copied before the stream starts.
+  /// @return True if the original client remains the only owner.
+  bool can_resize(uint64_t token);
 }  // namespace display_bridge

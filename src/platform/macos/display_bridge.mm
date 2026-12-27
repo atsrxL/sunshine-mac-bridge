@@ -5,13 +5,13 @@
 #include "display_bridge.h"
 
 #include <algorithm>
+#import <AppKit/AppKit.h>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#import <AppKit/AppKit.h>
 #define GL_SILENCE_DEPRECATION
 #include <poll.h>
 #include <pwd.h>
@@ -31,18 +31,72 @@ namespace display_bridge {
 
     /// @brief Shared ownership state, including an unacknowledged restore.
     struct state_t {
-      std::mutex lock;
-      std::string generation;
-      std::string retry_generation;
-      std::atomic_uint32_t display {};
-      size_t owners {};
-      int video_width {}, video_height {};  ///< Negotiated capture size, independent of the HiDPI mode.
+      std::mutex lock;  ///< Serializes lease ownership, IPC, and mode updates.
+      std::string generation;  ///< Active bridge session token.
+      std::string retry_generation;  ///< Pending restore retry token when bridge restore was unacknowledged.
+      std::atomic_uint32_t display {};  ///< Prepared CoreGraphics display identifier.
+      std::atomic_uint32_t mirror_sink {};  ///< Physical mirror receiver approved by the bridge.
+      std::atomic_uint64_t mode_gen {};  ///< Monotonic host-side display mode generation.
+      std::atomic_uint64_t cg_seq {};  ///< CoreGraphics display reconfiguration sequence counter.
+      uint64_t bridge_gen {};  ///< Last mode generation reported by the Swift bridge service.
+      uint64_t next_token {};  ///< Monotonic claim identity independent of mode changes.
+      uint64_t primary_token {};  ///< Original claimant, cleared when that client leaves.
+      std::atomic_uint64_t resize_token {};  ///< Published only while the primary is alone.
+      size_t owners {};  ///< Active local lease count.
+      int video_width {}, video_height {};  ///< Negotiated or reconfigured capture size.
+      bool awaiting_announce_size {};  ///< The first client omitted its HTTP mode and will supply dimensions over RTSP.
+      int display_width {}, display_height {};  ///< Verified virtual display pixel size from bridge replies.
+    };
+
+    /// @brief Parsed fields from one bounded JSON IPC reply.
+    struct exchange_reply_t {
+      bool ok {};  ///< True when the bridge accepted and verified the request.
+      uint32_t display {};  ///< Verified CoreGraphics display identifier, or 1 on restore.
+      uint32_t mirror_sink {};  ///< Verified physical receiver, or zero for an independent output.
+      int width {};  ///< Verified virtual display width in pixels when provided.
+      int height {};  ///< Verified virtual display height in pixels when provided.
+      int fps {};  ///< Verified virtual display refresh rate in Hz when provided.
+      bool hi_dpi {};  ///< Whether 2x HiDPI scaling is active when provided.
+      uint64_t generation {};  ///< Bridge mode generation counter when provided.
     };
 
     /// @brief Outlive the global RTSP server's shutdown callbacks.
     state_t &state() {
       static auto *s = new state_t;
       return *s;
+    }
+
+    /// @brief Revalidate the whole topology on receiver, source and third-party display changes.
+    void on_cg_display_reconfigured(CGDirectDisplayID, CGDisplayChangeSummaryFlags flags, void *) {
+      if (flags & kCGDisplayBeginConfigurationFlag) {
+        return;
+      }
+      constexpr CGDisplayChangeSummaryFlags relevant =
+        kCGDisplayMovedFlag |
+        kCGDisplaySetModeFlag |
+        kCGDisplayAddFlag |
+        kCGDisplayRemoveFlag |
+        kCGDisplayEnabledFlag |
+        kCGDisplayDisabledFlag |
+        kCGDisplayMirrorFlag |
+        kCGDisplayUnMirrorFlag |
+        kCGDisplayDesktopShapeChangedFlag;
+      if (!(flags & relevant)) {
+        return;
+      }
+      auto &s = state();
+      const auto current = s.display.load(std::memory_order_acquire);
+      if (current != 0) {
+        s.cg_seq.fetch_add(1, std::memory_order_acq_rel);
+      }
+    }
+
+    /// @brief Register the CoreGraphics reconfiguration callback once per process.
+    void ensure_cg_callback_registered() {
+      static std::once_flag once;
+      std::call_once(once, [] {
+        CGDisplayRegisterReconfigurationCallback(on_cg_display_reconfigured, nullptr);
+      });
     }
 
     /// @brief Check type, exact permissions and owner without following symlinks.
@@ -100,17 +154,22 @@ namespace display_bridge {
       return *directory;
     }
 
-    /// @brief Exchange a single bounded JSON line, returning zero on any failure.
-    uint32_t exchange(NSString *op, NSDictionary *fields = nil) {
+    /// @brief Exchange a single bounded JSON line, returning an empty failure reply on any error.
+    exchange_reply_t exchange(NSString *op, NSDictionary *fields = nil) {
       @autoreleasepool {
+        // A sync can queue behind a complete mirror detach, resize and reattach.
         // Restore waits for up to three WindowServer transitions, each bounded at two seconds.
-        const auto budget = [op isEqual:@"prepare"] ? 8000 : ([op isEqual:@"restore"] ? 7500 : 1500);
+        const auto budget = [op isEqual:@"prepare"]     ? 11500 :
+                            [op isEqual:@"restore"]     ? 7500 :
+                            [op isEqual:@"reconfigure"] ? 5500 :
+                            [op isEqual:@"sync"]        ? 5500 :
+                                                          1500;
         const auto until = clock::now() + std::chrono::milliseconds(budget);
         const auto &dir = socket_directory();
         const auto path = dir + "/control.sock";
         sockaddr_un address {};
         if (dir.empty() || path.size() >= sizeof(address.sun_path) || !private_node(dir, S_IFDIR | 0700) || !private_node(path, S_IFSOCK | 0600)) {
-          return 0;
+          return {};
         }
         address.sun_family = AF_UNIX;
         address.sun_len = sizeof(address);
@@ -120,29 +179,29 @@ namespace display_bridge {
         const int fd = sock.fd;
         const int one = 1;
         if (fd < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) < 0) {
-          return 0;
+          return {};
         }
         if (connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) < 0) {
           if (errno != EINPROGRESS || !ready(fd, POLLOUT, until)) {
-            return 0;
+            return {};
           }
           int error {};
           socklen_t length = sizeof(error);
           if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error) {
-            return 0;
+            return {};
           }
         }
         uid_t uid;
         gid_t gid;
         if (getpeereid(fd, &uid, &gid) != 0 || uid != geteuid()) {
-          return 0;
+          return {};
         }
 #if defined(SUNSHINE_MACOS_BRIDGE)
         // Never acquire a screen from a separate bridge left by an older build.
         pid_t peer {};
         socklen_t length = sizeof(peer);
         if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &length) != 0 || peer != getpid()) {
-          return 0;
+          return {};
         }
 #endif
 
@@ -157,7 +216,7 @@ namespace display_bridge {
         NSData *json = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
         [request release];
         if (!json || json.length >= 4096) {
-          return 0;
+          return {};
         }
         std::string line(static_cast<const char *>(json.bytes), json.length);
         line.push_back('\n');
@@ -167,7 +226,7 @@ namespace display_bridge {
           if (n > 0) {
             sent += n;
           } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
-            return 0;
+            return {};
           }
         }
         char buf[4096];
@@ -178,7 +237,7 @@ namespace display_bridge {
             continue;
           }
           if (n <= 0) {
-            return 0;
+            return {};
           }
           const bool complete = memchr(buf + used, '\n', n) != nullptr;
           used += n;
@@ -186,35 +245,81 @@ namespace display_bridge {
             continue;
           }
           if (memchr(buf, '\n', used) != buf + used - 1) {
-            return 0;
+            return {};
           }
           NSData *data = [NSData dataWithBytes:buf length:used - 1];
           id reply = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
           if (![reply isKindOfClass:NSDictionary.class] || ![reply[@"id"] isEqual:request_id] || reply[@"ok"] != (id) kCFBooleanTrue) {
-            return 0;
+            return {};
           }
-          auto integer = [](id value) -> uint32_t {
+          auto integer_u64 = [](id value, uint64_t &out) -> bool {
             if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((CFTypeRef) value) != CFNumberGetTypeID() || CFNumberIsFloatType((CFNumberRef) value)) {
-              return 0;
+              return false;
             }
-            auto u = [value unsignedLongLongValue];
-            return u <= UINT32_MAX ? static_cast<uint32_t>(u) : 0;
+            if ([value longLongValue] < 0) {
+              return false;
+            }
+            out = [value unsignedLongLongValue];
+            return true;
           };
-          if (integer(reply[@"v"]) != 1 || clock::now() >= until) {
-            return 0;
+          auto integer_u32 = [&integer_u64](id value) -> uint32_t {
+            uint64_t u {};
+            return integer_u64(value, u) && u <= UINT32_MAX ? static_cast<uint32_t>(u) : 0;
+          };
+          if (integer_u32(reply[@"v"]) != 1 || clock::now() >= until) {
+            return {};
           }
-          return [op isEqual:@"restore"] ? 1 : integer(reply[@"display"]);
+          exchange_reply_t parsed {};
+          parsed.ok = true;
+          if ([op isEqual:@"restore"]) {
+            parsed.display = 1;
+            return parsed;
+          }
+          parsed.display = integer_u32(reply[@"display"]);
+          if (!parsed.display) {
+            return {};
+          }
+          if (reply[@"mirrorSink"]) {
+            parsed.mirror_sink = integer_u32(reply[@"mirrorSink"]);
+            if (!parsed.mirror_sink || parsed.mirror_sink == parsed.display) {
+              return {};
+            }
+          }
+          const auto width = integer_u32(reply[@"width"]);
+          const auto height = integer_u32(reply[@"height"]);
+          const auto fps = integer_u32(reply[@"fps"]);
+          if (width <= static_cast<uint32_t>(INT_MAX)) {
+            parsed.width = static_cast<int>(width);
+          }
+          if (height <= static_cast<uint32_t>(INT_MAX)) {
+            parsed.height = static_cast<int>(height);
+          }
+          if (fps <= static_cast<uint32_t>(INT_MAX)) {
+            parsed.fps = static_cast<int>(fps);
+          }
+          parsed.hi_dpi = reply[@"hiDPI"] == (id) kCFBooleanTrue;
+          if (reply[@"generation"]) {
+            uint64_t gen {};
+            if (!integer_u64(reply[@"generation"], gen)) {
+              return {};
+            }
+            parsed.generation = gen;
+          }
+          return parsed;
         }
-        return 0;
+        return {};
       }
     }
 
     /// @brief Retain the generation ID until restore has been acknowledged.
     void restore() {
       auto &s = state();
-      s.display = 0;
+      s.display.store(0, std::memory_order_release);
+      s.mirror_sink.store(0, std::memory_order_release);
       s.video_width = s.video_height = 0;
-      if (exchange(@"restore")) {
+      s.display_width = s.display_height = 0;
+      s.bridge_gen = 0;
+      if (exchange(@"restore").ok) {
         s.generation.clear();
       } else if (s.retry_generation != s.generation) {
         NSLog(@"Sunshine display bridge restore unacknowledged");
@@ -228,7 +333,7 @@ namespace display_bridge {
               if (pending.owners || pending.generation != generation) {
                 return;
               }
-              if (exchange(@"restore")) {
+              if (exchange(@"restore").ok) {
                 pending.generation.clear();
                 pending.retry_generation.clear();
                 return;
@@ -320,6 +425,7 @@ namespace display_bridge {
 
   std::unique_ptr<lease> lease::acquire(int width, int height, int fps, bool hdr, std::string_view client) {
     @autoreleasepool {
+      ensure_cg_callback_registered();
       auto &s = state();
       std::lock_guard lock(s.lock);
       if (!(width == 0 && height == 0 && fps == 0) && (width <= 0 || height <= 0 || fps <= 0)) {
@@ -342,20 +448,34 @@ namespace display_bridge {
           name = nil;
         }
       }
-      const auto display = exchange(@"prepare", @{@"width": @(width),
-                                                  @"height": @(height),
-                                                  @"fps": @(fps),
-                                                  @"hdr": @(static_cast<BOOL>(hdr)),
-                                                  @"client": name ?: @""});
-      if (!display || (!prepare && display != s.display)) {
+      const auto reply = exchange(@"prepare", @{@"width": @(width),
+                                                @"height": @(height),
+                                                @"fps": @(fps),
+                                                @"hdr": @(static_cast<BOOL>(hdr)),
+                                                @"client": name ?: @"",
+                                                @"rememberMode": @(static_cast<BOOL>(client.empty() || name != nil))});
+      const auto display = reply.ok ? reply.display : 0;
+      if (!display || (!prepare && display != s.display.load(std::memory_order_acquire))) {
         if (prepare) {
           restore();
         }
         return {};
       }
-      s.display = display;
-      auto claim = std::unique_ptr<lease>(new lease(prepare));
+      s.mirror_sink.store(reply.mirror_sink, std::memory_order_release);
+      s.display.store(display, std::memory_order_release);
+      if (prepare) {
+        s.bridge_gen = reply.generation;
+        if (reply.width > 0 && reply.height > 0) {
+          s.display_width = reply.width;
+          s.display_height = reply.height;
+        }
+        s.mode_gen.fetch_add(1, std::memory_order_acq_rel);
+        s.awaiting_announce_size = width == 0 && height == 0;
+        s.primary_token = ++s.next_token;
+      }
+      auto claim = std::unique_ptr<lease>(new lease(prepare ? s.primary_token : 0));
       ++s.owners;
+      s.resize_token.store(prepare ? s.primary_token : 0, std::memory_order_release);
       return claim;
     }
   }
@@ -363,24 +483,154 @@ namespace display_bridge {
   lease::~lease() {
     auto &s = state();
     std::lock_guard lock(s.lock);
-    if (--s.owners == 0) {
+    if (prepared) {
+      s.primary_token = 0;
+    }
+    --s.owners;
+    s.resize_token.store(s.owners == 1 ? s.primary_token : 0, std::memory_order_release);
+    if (s.owners == 0) {
       restore();
     }
   }
 
   bool lease::confirm(int width, int height, int fps, bool hdr) const {
     auto &s = state();
-    std::lock_guard lock(s.lock);
+    std::unique_lock lock(s.lock);
     // One NV12 buffer is shared by all encoders. The zero-copy path has no scaler.
-    if (hdr || (fps != 60 && fps != 120) || width <= 0 || height <= 0 || (!prepared && (width != s.video_width || height != s.video_height)) || !s.display || exchange(@"confirm", @{@"fps": @(fps)}) != s.display) {
+    const auto current_display = s.display.load(std::memory_order_acquire);
+    if (hdr || (fps != 60 && fps != 120) || width <= 0 || height <= 0 || (!prepared && (width != s.video_width || height != s.video_height)) || !current_display) {
       return false;
     }
-    s.video_width = width;
-    s.video_height = height;
+    const auto reply = exchange(@"confirm", @{@"fps": @(fps)});
+    if (!reply.ok || reply.display != current_display) {
+      return false;
+    }
+    if (reply.generation > 0 && reply.generation != s.bridge_gen) {
+      // A join must not consume a mode change that the capture thread has yet to see.
+      return false;
+    }
+    // An explicitly fixed display mode may differ from the client's original ANNOUNCE.
+    // Feed the same verified pixels to ScreenCaptureKit, the encoder and input.
+    s.video_width = s.display_width > 0 ? s.display_width : width;
+    s.video_height = s.display_height > 0 ? s.display_height : height;
+    if (prepared && s.awaiting_announce_size) {
+      // Older clients can omit HTTP mode. Apply ANNOUNCE through the same
+      // verified policy as a live request before any capture worker starts.
+      s.awaiting_announce_size = false;
+      lock.unlock();
+      return reconfigure(resize_token, width, height);
+    }
     return true;
   }
 
   uint32_t target() {
-    return state().display.load();
+    return state().display.load(std::memory_order_acquire);
+  }
+
+  uint32_t mirror_sink() {
+    return state().mirror_sink.load(std::memory_order_acquire);
+  }
+
+  bool owns_generation(std::string_view generation) {
+    auto &s = state();
+    std::lock_guard lock(s.lock);
+    return s.owners && !generation.empty() && s.generation == generation;
+  }
+
+  bool reconfigure(uint64_t token, int width, int height) {
+    @autoreleasepool {
+      if (width <= 0 || height <= 0) {
+        return false;
+      }
+      auto &s = state();
+      std::lock_guard lock(s.lock);
+      const auto current_display = s.display.load(std::memory_order_acquire);
+      if (!can_resize(token) || s.generation.empty() || !current_display) {
+        return false;
+      }
+      // Forward even same-size requests so switching back to follow mode
+      // uses the latest client dimensions while a fixed size is active.
+      const auto reply = exchange(@"reconfigure", @{@"width": @(width),
+                                                    @"height": @(height)});
+      if (!reply.ok || !reply.display) {
+        return false;
+      }
+      if (reply.generation > 0 && reply.generation == s.bridge_gen && reply.display == current_display && reply.width == s.video_width && reply.height == s.video_height && reply.mirror_sink == s.mirror_sink.load(std::memory_order_acquire)) {
+        return true;
+      }
+      s.mirror_sink.store(reply.mirror_sink, std::memory_order_release);
+      s.display.store(reply.display, std::memory_order_release);
+      s.video_width = reply.width > 0 ? reply.width : width;
+      s.video_height = reply.height > 0 ? reply.height : height;
+      s.display_width = s.video_width;
+      s.display_height = s.video_height;
+      if (reply.generation > 0) {
+        s.bridge_gen = reply.generation;
+      }
+      s.mode_gen.fetch_add(1, std::memory_order_acq_rel);
+      return true;
+    }
+  }
+
+  sync_status_e sync_mode(uint64_t expected_generation) {
+    @autoreleasepool {
+      auto &s = state();
+      std::lock_guard lock(s.lock);
+      const auto current_display = s.display.load(std::memory_order_acquire);
+      if (!s.owners || s.generation.empty() || !current_display) {
+        return sync_status_e::invalid;
+      }
+      if (s.mode_gen.load(std::memory_order_acquire) != expected_generation) {
+        return sync_status_e::reinit;
+      }
+      const auto reply = exchange(@"sync");
+      if (!reply.ok || !reply.display) {
+        return sync_status_e::invalid;
+      }
+      const bool display_changed = reply.display != current_display;
+      const bool bridge_gen_changed = reply.generation > 0 && reply.generation != s.bridge_gen;
+      const bool size_changed_without_gen =
+        reply.generation == 0 && reply.width > 0 && reply.height > 0 &&
+        (reply.width != s.video_width || reply.height != s.video_height);
+      if (display_changed || bridge_gen_changed || size_changed_without_gen) {
+        s.mirror_sink.store(reply.mirror_sink, std::memory_order_release);
+        s.display.store(reply.display, std::memory_order_release);
+        if (reply.generation > 0) {
+          s.bridge_gen = reply.generation;
+        }
+        if (reply.width > 0 && reply.height > 0) {
+          s.video_width = reply.width;
+          s.video_height = reply.height;
+          s.display_width = reply.width;
+          s.display_height = reply.height;
+        }
+        s.mode_gen.fetch_add(1, std::memory_order_acq_rel);
+        return sync_status_e::reinit;
+      }
+      return sync_status_e::unchanged;
+    }
+  }
+
+  void wait_for_reconfigure() {
+    auto &s = state();
+    std::lock_guard lock(s.lock);
+  }
+
+  uint64_t mode_generation() {
+    return state().mode_gen.load(std::memory_order_acquire);
+  }
+
+  uint64_t cg_reconfig_seq() {
+    return state().cg_seq.load(std::memory_order_acquire);
+  }
+
+  std::pair<int, int> video_size() {
+    auto &s = state();
+    std::lock_guard lock(s.lock);
+    return {s.video_width, s.video_height};
+  }
+
+  bool can_resize(uint64_t token) {
+    return token != 0 && state().resize_token.load(std::memory_order_acquire) == token;
   }
 }  // namespace display_bridge

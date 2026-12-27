@@ -671,6 +671,23 @@ namespace rtsp_stream {
     }
 
 #ifdef __APPLE__
+    /**
+     * @brief Yield to Jump without joining stream workers on the Swift display queue.
+     * @param generation The lease observed when the newer Jump connection arrived.
+     */
+    void schedule_jump_takeover(std::string generation) {
+      asio::post(io_context, [this, generation = std::move(generation)] {
+        auto admission = display_bridge::admission_lock();
+        if (!admission.owns_lock() || !display_bridge::owns_generation(generation)) {
+          return;
+        }
+        BOOST_LOG(info) << "Jump Desktop connected, ending Sunshine sessions"sv;
+        discard_pending();
+        clear(true);
+        input::terminate_gamepads();
+      });
+    }
+
     std::mutex pending_mutex;  ///< Protect the timer, handshake claim and pop as one operation.
 
     /// @brief Atomically revoke a pending claim, including sockets that already accepted it.
@@ -707,6 +724,22 @@ namespace rtsp_stream {
           i++;
         }
       }
+    }
+
+    /**
+     * @brief Check whether the sole active session belongs to a given paired client certificate.
+     *
+     * @param cert PEM-encoded client certificate to compare.
+     * @return True when exactly one active session exists and matches `cert`.
+     */
+    bool is_sole_session_for_cert(std::string_view cert) {
+      auto lg = _session_slots.lock();
+      if (_session_slots->size() != 1) {
+        return false;
+      }
+      auto &slot = *(*_session_slots->begin());
+      return stream::session::state(slot) != stream::session::state_e::STOPPING &&
+             stream::session::client_cert(slot) == cert;
     }
 
     /**
@@ -808,8 +841,27 @@ namespace rtsp_stream {
   }
 
 #ifdef __APPLE__
+  void schedule_jump_takeover(const char *generation) {
+    if (generation && *generation) {
+      server.schedule_jump_takeover(generation);
+    }
+  }
+
   bool launch_pending() {
     return static_cast<bool>(server.launch_event.view(0s));
+  }
+
+  bool is_sole_session_for_cert(std::string_view cert) {
+    server.clear(false);
+    return !cert.empty() && server.is_sole_session_for_cert(cert);
+  }
+
+  void replace_sessions_for_cert_unlocked(std::string_view cert) {
+    if (cert.empty()) {
+      return;
+    }
+    server.discard_pending(cert);
+    server.clear_by_cert(cert);
   }
 #endif
 

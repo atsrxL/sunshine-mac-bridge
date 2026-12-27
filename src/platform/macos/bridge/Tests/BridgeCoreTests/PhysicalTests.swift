@@ -328,6 +328,74 @@ final class PhysicalTests: XCTestCase {
         XCTAssertTrue(rig.calls[0].1)
     }
 
+    /// @brief Replay a third-party takeover both before and after the old host exited.
+    func testExternalMirrorSurvivesRecoveryWithoutEnablingItsSink() throws {
+        var (record, panel, virtual) = try makeFixture()
+        record.disconnectSession = "previous"
+        var external = virtual
+        external.uuid = "jump"
+        external.id = 198
+        external.mirrored = true
+        panel.mirrored = true
+        panel.mirrors = external.id
+        panel.active = false
+        virtual.mirrored = true
+        virtual.mirrors = external.id
+        virtual.active = false
+        virtual.main = false
+        let rig = DisplayRig([virtual, panel, external])
+        try record.reconnectPhysical(using: rig.io)
+        XCTAssertTrue(record.panelRecovered(in: try rig.io.readScreens()))
+        XCTAssertFalse(panel.usable)
+        XCTAssertFalse(external.usable)
+        XCTAssertFalse(record.canRestoreOrigins(try rig.io.readScreens()))
+        XCTAssertTrue(rig.calls.isEmpty)
+        // The external mirror can be active before WindowServer promotes it to main.
+        external.main = false
+        XCTAssertTrue(record.panelRecovered(in: [panel, virtual, external]))
+        external.main = true
+        rig.entries.removeFirst()
+        let dir = URL(fileURLWithPath: "/tmp/sdb-replay-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("layout.json")
+        let manager = DisplayManager(directory: dir)
+        for wasMirror in [false, true] {
+            record.mirrorRequested = wasMirror
+            record.disconnectSession = wasMirror ? nil : "previous"
+            try JSONEncoder().encode(record).write(to: file)
+            try manager.restore(using: rig.io)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            XCTAssertEqual(manager.lastEvent, "external_layout_preserved")
+            XCTAssertTrue(rig.calls.isEmpty)
+        }
+        XCTAssertEqual(rig.entries.map(\.screen), [panel, external])
+    }
+
+    /// @brief Never treat a partial group, an inactive source or our own source as recovery.
+    func testInvalidMirrorWaitsWithoutWritingToWindowServer() throws {
+        var (record, panel, source) = try makeFixture()
+        record.disconnectSession = "session"
+        panel.active = false
+        panel.mirrored = true
+        panel.mirrors = source.id
+        source.mirrored = true
+        let rig = DisplayRig([panel, source])
+        for mutate in [
+            { (_: inout Screen) in },
+            { (s: inout Screen) in s.uuid = "other"; s.active = false },
+            { (s: inout Screen) in s.uuid = "other"; s.id = 99 },
+            { (s: inout Screen) in s.uuid = "other"; s.mirrors = panel.id },
+            { (s: inout Screen) in s.uuid = "other"; s.mirrored = false },
+            { (s: inout Screen) in s.uuid = "other"; s.online = false }
+        ] {
+            rig.entries[1].screen = source
+            mutate(&rig.entries[1].screen)
+            assertFailure("mirror_transition") { try record.reconnectPhysical(using: rig.io) }
+            XCTAssertTrue(rig.calls.isEmpty)
+        }
+    }
+
     func testReconnectPhysicalRecoversOnlineInactiveDisplay() throws {
         let (record, physical, virtual) = try makeFixture()
         var inactivePhysical = physical

@@ -177,9 +177,118 @@ extension Journal {
             return
         }
 
-        if io.isOnline(displayID) && io.isActive(displayID) {
-            return
+        if io.isOnline(displayID) {
+            if io.isActive(displayID) { return }
+            let live = try io.readScreens()
+            guard let panel = live.first(where: { $0.id == displayID && $0.uuid == target.uuid }) else {
+                throw Failure("physical_display_missing")
+            }
+            if panel.mirrored || panel.mirrors != 0 {
+                // Never enable a mirror receiver. WindowServer may still be
+                // assembling the group, so let the host retry its readback.
+                guard panelRecovered(in: live) else { throw Failure("mirror_transition") }
+                return
+            }
         }
         try io.setEnabled(displayID, true)
+    }
+
+    /**
+     * @brief Check physical recovery without granting permission to capture an external desktop.
+     *
+     * @param layout A fresh snapshot of online displays, possibly after a hot-plug.
+     * @return True for the original usable panel or a verified receiver of another active source.
+     */
+    func panelRecovered(in layout: [Screen]) -> Bool {
+        guard original.count == 1, let original = original.first, !original.uuid.isEmpty,
+              let panel = layout.first(where: { $0.uuid == original.uuid }),
+              panel.id != 0, panel.online, !owns(panel) else { return false }
+        if panel.usable { return true }
+        guard panel.mirrored, !panel.main, panel.mirrors != 0, panel.mirrors != panel.id,
+              let source = layout.first(where: { $0.id == panel.mirrors }),
+              !source.uuid.isEmpty, source.uuid != panel.uuid, !owns(source),
+              source.online, source.active, source.mirrored, source.mirrors == 0
+        else { return false }
+        return true
+    }
+}
+
+extension Screen {
+    /// @brief Read the device name independently of the selected ICC profile.
+    var displayName: String? {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+              let deviceClass = kColorSyncDisplayDeviceClass?.takeUnretainedValue(),
+              let key = kColorSyncDeviceDescription?.takeUnretainedValue(),
+              let info = ColorSyncDeviceCopyDeviceInfo(deviceClass, uuid)?.takeRetainedValue(),
+              let name = (info as NSDictionary)[key] as? String else { return nil }
+        return name
+    }
+
+    /// @brief Match the panel's device name, independently of its current ICC profile.
+    var isPiKVM: Bool { displayName.map(Self.isPiKVMName) ?? false }
+
+    /// Only opt a named PiKVM receiver into mirroring, never an arbitrary HDMI display.
+    static func isPiKVMName(_ name: String) -> Bool {
+        name.split(whereSeparator: \.isWhitespace).first?.lowercased() == "pikvm"
+    }
+}
+
+extension Journal {
+    /// Validate the direction and both identities of our mirror group. A macOS
+    /// mirror receiver is online but may be inactive and track the source mode.
+    func ownsMirror(_ layout: [Screen]) -> Bool {
+        guard layout.count == 2, hasMirrorReceiver(layout), let source = layout.first(where: owns) else {
+            return false
+        }
+        return source.active && source.main && source.mirrored && source.mirrors == 0 &&
+            source.x == 0 && source.y == 0
+    }
+
+    /// @brief A third display may already be main. Detach only the recorded directed link.
+    /// @param layout The complete live layout during cleanup.
+    /// @return True only for the original receiver still pointing at our verified output.
+    func hasMirrorReceiver(_ layout: [Screen]) -> Bool {
+        guard mirrorRequested == true, disconnectSession == nil,
+              original.count == 1, let panel = original.first,
+              let source = layout.first(where: owns),
+              source.id != 0, source.id != panel.id, source.uuid != panel.uuid,
+              source.id == ownedLayout?.first(where: owns)?.id,
+              source.online,
+              let sink = layout.first(where: { $0.uuid == panel.uuid && $0.id == panel.id })
+        else { return false }
+        return sink.online && !sink.main && sink.mirrored && sink.mirrors == source.id
+    }
+
+    /// @brief Check for an independent recovery desktop before releasing a demoted virtual output.
+    /// @param layout The complete live layout during cleanup.
+    /// @return True for an online, active external main source distinct from both recorded displays.
+    func hasExternalMain(_ layout: [Screen]) -> Bool {
+        guard original.count == 1, let panel = original.first, !panel.uuid.isEmpty else { return false }
+        return layout.contains {
+            $0.id != 0 && !$0.uuid.isEmpty && $0.uuid != panel.uuid && !owns($0) &&
+                $0.online && $0.active && $0.main && $0.mirrors == 0
+        }
+    }
+
+    /// WindowServer can select another cached mode when the HDMI output goes
+    /// offline. Verify the surviving display before correcting its mode.
+    func isSoleVirtual(_ layout: [Screen], id: UInt32) -> Bool {
+        guard layout.count == 1, let source = layout.first else { return false }
+        return source.id == id && source.uuid == virtualUUID && source.usable &&
+            source.main && source.x == 0 && source.y == 0
+    }
+
+    /// Permit only the expected transition from mirroring or offline HDMI
+    /// to our extended layout, with the original physical timing and identity.
+    func canRestoreOrigins(_ layout: [Screen]) -> Bool {
+        guard mirrorRequested == true || disconnectSession != nil,
+              original.count == 1, var panel = original.first, layout.count == 2,
+              let width = Int32(exactly: panel.mode.w), width > 0,
+              let source = layout.first(where: owns),
+              source.id == ownedLayout?.first(where: owns)?.id, source.usable,
+              source.main, source.x == 0, source.y == 0 else { return false }
+        panel.main = false
+        panel.x = -width
+        return layout.contains(panel)
     }
 }

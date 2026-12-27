@@ -33,6 +33,9 @@ extern "C" {
 #include "logging.h"
 #include "nvenc/nvenc_encoder.h"
 #include "platform/common.h"
+#ifdef __APPLE__
+  #include "platform/macos/display_bridge.h"
+#endif
 #include "sync.h"
 #include "video.h"
 
@@ -1786,6 +1789,25 @@ namespace video {
                 display_p = std::clamp(*switch_display_event->pop(), 0, static_cast<int>(display_names.size()) - 1);
               }
 
+#ifdef __APPLE__
+              if (display_bridge::enabled()) {
+                if (const auto [bw, bh] = display_bridge::video_size(); bw > 0 && bh > 0) {
+                  for (auto &ctx : capture_ctxs) {
+                    ctx.config.width = bw;
+                    ctx.config.height = bh;
+                  }
+                }
+              }
+#endif
+
+              // The last encoder can retire during a display handoff.
+              if (capture_ctxs.empty()) {
+                auto next = capture_ctx_queue->pop();
+                if (!next) {
+                  return;
+                }
+                capture_ctxs.emplace_back(std::move(*next));
+              }
               // reset_display() will sleep between retries
               reset_display(disp, encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
               if (disp) {
@@ -1795,6 +1817,12 @@ namespace video {
             if (!disp) {
               return;
             }
+
+#ifdef __APPLE__
+            if (display_bridge::enabled()) {
+              input::bind_primary_display();
+            }
+#endif
 
             display_wp = disp;
 
@@ -2890,6 +2918,16 @@ namespace video {
       return;
     }
 
+#ifdef __APPLE__
+    auto notified_size = std::make_pair(config.width, config.height);
+    if (display_bridge::enabled()) {
+      if (const auto [width, height] = display_bridge::video_size(); width > 0 && height > 0) {
+        config.width = width;
+        config.height = height;
+      }
+    }
+#endif
+
     ref->capture_ctx_queue->raise(capture_ctx_t {images, config});
 
     if (!ref->capture_ctx_queue->running()) {
@@ -2900,6 +2938,10 @@ namespace video {
 
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
+#ifdef __APPLE__
+    auto idr_events = mail->event<bool>(mail::idr);
+    auto resolution_change_event = mail->event<std::pair<std::uint32_t, std::uint32_t>>(mail::resolution_change);
+#endif
 
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
@@ -2920,6 +2962,18 @@ namespace video {
 
         display = ref->display_wp->lock();
       }
+      if (!display) {
+        continue;
+      }
+
+#ifdef __APPLE__
+      // The bridge captures verified pixel dimensions without a scaler. Use
+      // this capture's own size even if the next mode is already pending.
+      if (display_bridge::enabled()) {
+        config.width = display->width;
+        config.height = display->height;
+      }
+#endif
 
       auto &encoder = *chosen_encoder;
 
@@ -2930,6 +2984,17 @@ namespace video {
 
       // absolute mouse coordinates require that the dimensions of the screen are known
       touch_port_event->raise(make_port(display.get(), config));
+
+#ifdef __APPLE__
+      if (display_bridge::enabled() && notified_size != std::make_pair(config.width, config.height)) {
+        BOOST_LOG(info) << "Display resolution changed: "sv
+                        << notified_size.first << 'x' << notified_size.second
+                        << " -> "sv << config.width << 'x' << config.height;
+        notified_size = std::make_pair(config.width, config.height);
+        resolution_change_event->raise(std::make_pair(static_cast<std::uint32_t>(config.width), static_cast<std::uint32_t>(config.height)));
+        idr_events->raise(true);
+      }
+#endif
 
       // Update client with our current HDR display state
       hdr_info_t hdr_info = std::make_unique<hdr_info_raw_t>(false);

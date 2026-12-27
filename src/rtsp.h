@@ -66,8 +66,21 @@ namespace rtsp_stream {
   void launch_session_clear(uint32_t launch_session_id);
 
 #ifdef __APPLE__
+  /// @brief Schedule a generation-scoped session stop on the RTSP event loop.
+  /// @param generation Borrowed bridge session identifier, copied before returning.
+  void schedule_jump_takeover(const char *generation);
+
   /// @brief Whether the single RTSP handshake slot is occupied.
   bool launch_pending();
+
+  /// @brief Report whether the sole active streaming session belongs to a paired client certificate.
+  /// @param cert PEM-encoded certificate of the paired client.
+  /// @return True when exactly one active session is running and matches `cert`.
+  bool is_sole_session_for_cert(std::string_view cert);
+
+  /// @brief Stop and join sessions owned by a paired client while the caller holds `admission_lock()`.
+  /// @param cert PEM-encoded certificate of the paired client.
+  void replace_sessions_for_cert_unlocked(std::string_view cert);
 #endif
 
   /**

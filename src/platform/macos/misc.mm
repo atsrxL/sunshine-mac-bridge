@@ -13,17 +13,23 @@
 #endif
 
 // standard includes
+#include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <ifaddrs.h>
 
 // platform includes
 #include <arpa/inet.h>
+#include <crt_externs.h>
 #include <dlfcn.h>
 #include <Foundation/Foundation.h>
 #include <mach-o/dyld.h>
 #include <net/if_dl.h>
 #include <pwd.h>
+#include <spawn.h>
 #include <sys/qos.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // lib includes
 #include <boost/asio/ip/address.hpp>
@@ -283,7 +289,7 @@ namespace platf {
   /**
    * @brief Forward a signal to the restarted child process.
    *
-   * This handler is installed in the parent (supervisor) process after forking
+   * This handler is installed in the parent (supervisor) process after spawning
    * the new Sunshine instance. It ensures that signals like SIGINT (Ctrl+C)
    * are delivered to the child.
    *
@@ -295,17 +301,50 @@ namespace platf {
     }
   }
 
+  int spawn_restart(pid_t &child, const char *executable, char *const argv[]) {
+    posix_spawnattr_t attributes;
+    int error = posix_spawnattr_init(&attributes);
+    if (error) {
+      return error;
+    }
+
+    posix_spawn_file_actions_t actions;
+    error = posix_spawn_file_actions_init(&actions);
+    if (!error) {
+      // Never close arbitrary descriptors in a live AppKit process. libdispatch
+      // and other frameworks may own guarded descriptors that reject close().
+      error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP);
+      if (!error) {
+        error = posix_spawnattr_setpgroup(&attributes, 0);
+      }
+      for (int fd = STDIN_FILENO; !error && fd <= STDERR_FILENO; ++fd) {
+        if (fcntl(fd, F_GETFD) >= 0) {
+          error = posix_spawn_file_actions_addinherit_np(&actions, fd);
+        }
+      }
+      if (!error) {
+        error = posix_spawn(&child, executable, &actions, &attributes, argv, *_NSGetEnviron());
+      }
+      posix_spawn_file_actions_destroy(&actions);
+    }
+    posix_spawnattr_destroy(&attributes);
+    return error;
+  }
+
+  bool detach_menu_restart(std::string_view executable, pid_t parent, bool terminal) {
+    return parent == 1 && !terminal && executable.ends_with(".app/Contents/MacOS/Sunshine"sv);
+  }
+
   /**
    * @brief Request a Sunshine process restart on exit.
    *
-   * This is registered as an atexit handler by restart(). It forks a child
+   * This is registered as an atexit handler by restart(). It spawns a child
    * process with a fresh PID so that macOS WindowServer treats it as a new
    * application (required for the system tray icon to reinitialize).
    *
-   * The parent process stays alive as a transparent supervisor: it forwards
-   * signals (SIGINT, SIGTERM, SIGHUP) to the child and blocks in waitpid().
-   * This keeps the shell tracking the original PID as its foreground job,
-   * preserving Ctrl+C and terminal log output.
+   * Launch Services menu apps retire their original PID so WindowServer can
+   * discard its inactive status item. Terminal launches keep a supervisor
+   * that forwards signals and waits for the child to preserve job control.
    */
   void restart_on_exit() {
     char executable[2048];
@@ -315,33 +354,18 @@ namespace platf {
       return;
     }
 
-    // ASIO doesn't use O_CLOEXEC, so we have to close all fds ourselves.
-    int openmax = (int) sysconf(_SC_OPEN_MAX);
-    for (int fd = STDERR_FILENO + 1; fd < openmax; fd++) {
-      close(fd);
-    }
-
-    // Fork a child process to get a fresh PID.
-    // A new PID is required on macOS because WindowServer associates GUI state
-    // (tray icons, activation policy) with the PID. After execv with the same PID,
-    // WindowServer retains stale state and silently refuses to show new tray icons.
-    pid_t child = fork();
-    if (child < 0) {
-      BOOST_LOG(fatal) << "fork() failed: "sv << errno;
+    pid_t child;
+    if (const int error = spawn_restart(child, executable, lifetime::get_argv())) {
+      std::fprintf(stderr, "Sunshine restart failed (posix_spawn error %d)\n", error);
       return;
     }
 
-    if (child == 0) {
-      // Child: create a new process group so that the parent's signal
-      // forwarding targets only this child, not the parent itself.
-      setpgid(0, 0);
-
-      // Replace this child with the new Sunshine instance
-      execv(executable, lifetime::get_argv());
-
-      // If execv fails, exit the child immediately without running atexit handlers
-      _exit(1);
+#if defined(SUNSHINE_MACOS_BRIDGE)
+    const bool terminal = isatty(STDIN_FILENO) || isatty(STDOUT_FILENO) || isatty(STDERR_FILENO);
+    if (display_bridge::enabled() && detach_menu_restart(executable, getppid(), terminal)) {
+      _exit(0);
     }
+#endif
 
     // Parent: become a transparent supervisor.
     // The parent stays alive so the shell continues to track it as the
@@ -358,7 +382,11 @@ namespace platf {
     sigaction(SIGHUP, &sa, nullptr);
 
     int status;
-    waitpid(child, &status, 0);
+    while (waitpid(child, &status, 0) < 0) {
+      if (errno != EINTR) {
+        _exit(1);
+      }
+    }
 
     // Exit immediately without running additional atexit handlers or
     // static destructors. The child has already taken over.

@@ -59,6 +59,7 @@ namespace mail {
   MAIL(invalidate_ref_frames);  ///< Invalidate ref frames.
   MAIL(gamepad_feedback);  ///< Gamepad feedback.
   MAIL(hdr);  ///< HDR.
+  MAIL(resolution_change);  ///< Host-to-client resolution change notification.
 #undef MAIL
 
 }  // namespace mail

@@ -5,10 +5,12 @@
 #pragma once
 
 // standard includes
+#include <string_view>
 #include <vector>
 
 // platform includes
 #include <CoreGraphics/CoreGraphics.h>
+#include <sys/types.h>
 
 namespace platf {
   /**
@@ -17,6 +19,26 @@ namespace platf {
    * @return True when Sunshine can capture the screen.
    */
   bool is_screen_capture_allowed();
+
+  /**
+   * @brief Launch a replacement in its own process group, inheriting only open standard streams.
+   *
+   * @param child Receives the replacement PID on success.
+   * @param executable Path to the new program.
+   * @param argv Null-terminated argument vector for the replacement.
+   * @return Zero on success or a POSIX error number.
+   */
+  int spawn_restart(pid_t &child, const char *executable, char *const argv[]);
+
+  /**
+   * @brief Decide whether a freshly replaced menu app should exit immediately.
+   *
+   * @param executable Path to the running executable.
+   * @param parent Parent PID of the retiring app.
+   * @param terminal Whether the caller has terminal I/O to supervise.
+   * @return True if the old app can exit without waiting for the replacement.
+   */
+  bool detach_menu_restart(std::string_view executable, pid_t parent, bool terminal);
 }  // namespace platf
 
 namespace dyn {

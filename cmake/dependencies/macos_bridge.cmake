@@ -31,4 +31,5 @@ target_compile_definitions(sunshine_bridge INTERFACE SUNSHINE_MACOS_BRIDGE=1)
 target_link_directories(sunshine_bridge INTERFACE "${_swift_resource_dir}/macosx" "${_swift_sdk}/usr/lib/swift")
 target_link_options(sunshine_bridge INTERFACE LINKER:-rpath,/usr/lib/swift)
 target_link_libraries(sunshine_bridge INTERFACE "${_swift_archive}"
-        "-framework ColorSync" "-framework ServiceManagement" "-framework AppKit")
+        "-framework ColorSync" "-framework ServiceManagement" "-framework AppKit"
+        "-framework Security" "-framework ApplicationServices")

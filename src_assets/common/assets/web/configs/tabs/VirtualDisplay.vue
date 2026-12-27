@@ -104,9 +104,19 @@ function addClientOverride() {
   }
   props.config.clients.push({
     name: '',
-    width: 3040,
-    height: 1904,
+    sizeMode: 'follow',
+    width: 0,
+    height: 0,
+    hiDPI: null,
   })
+}
+
+/** @brief Seed a newly selected fixed size without discarding edits when switching back and forth. */
+function onClientModeChange(client) {
+  if (client.sizeMode === 'fixed' && isFollowClient(client)) {
+    client.width = lastCustomResolution.value.width
+    client.height = lastCustomResolution.value.height
+  }
 }
 
 function removeClientOverride(index) {
@@ -138,6 +148,14 @@ function removeClientOverride(index) {
         <span>{{ $t('config.macos_display_paused_warning') }}</span>
       </div>
     </div>
+
+    <Checkbox
+      class="mb-3"
+      id="macos_display_jump_exclusive"
+      locale-prefix="config"
+      v-model="props.config.jumpExclusive"
+      default="true"
+    ></Checkbox>
 
     <!-- Soft-disable physical displays -->
     <div class="mb-3">
@@ -257,8 +275,8 @@ function removeClientOverride(index) {
           <thead>
             <tr>
               <th scope="col">{{ $t('config.macos_display_client_name') }}</th>
-              <th scope="col" class="dimension-col">{{ $t('config.macos_display_client_width') }}</th>
-              <th scope="col" class="dimension-col">{{ $t('config.macos_display_client_height') }}</th>
+              <th scope="col" class="dimension-col">{{ $t('config.macos_display_client_resolution') }}</th>
+              <th scope="col" class="scaling-col">{{ $t('config.macos_display_client_scaling') }}</th>
               <th scope="col" class="action-col"></th>
             </tr>
           </thead>
@@ -274,26 +292,48 @@ function removeClientOverride(index) {
                 />
               </td>
               <td>
-                <input
-                  type="number"
-                  class="form-control font-monospace"
-                  min="0"
-                  max="7680"
-                  step="2"
-                  placeholder="3040"
-                  v-model.number="client.width"
-                />
+                <select
+                  class="form-select client-resolution-mode"
+                  :aria-label="$t('config.macos_display_client_resolution')"
+                  v-model="client.sizeMode"
+                  @change="onClientModeChange(client)"
+                >
+                  <option value="follow">{{ $t('config.macos_display_resolution_follow') }}</option>
+                  <option value="fixed">{{ $t('config.macos_display_resolution_custom') }}</option>
+                  <option value="inherit">{{ $t('config.macos_display_client_inherit') }}</option>
+                </select>
+                <div v-if="client.sizeMode === 'fixed'" class="d-flex align-items-center gap-1 mt-2">
+                  <input
+                    type="number"
+                    class="form-control font-monospace"
+                    :aria-label="$t('config.macos_display_client_width')"
+                    min="640"
+                    max="7680"
+                    step="2"
+                    v-model.number="client.width"
+                  />
+                  <span aria-hidden="true">×</span>
+                  <input
+                    type="number"
+                    class="form-control font-monospace"
+                    :aria-label="$t('config.macos_display_client_height')"
+                    min="480"
+                    max="4320"
+                    step="2"
+                    v-model.number="client.height"
+                  />
+                </div>
               </td>
               <td>
-                <input
-                  type="number"
-                  class="form-control font-monospace"
-                  min="0"
-                  max="4320"
-                  step="2"
-                  placeholder="1904"
-                  v-model.number="client.height"
-                />
+                <select
+                  class="form-select client-scaling"
+                  :aria-label="$t('config.macos_display_client_scaling')"
+                  v-model="client.hiDPI"
+                >
+                  <option :value="null">{{ $t('config.macos_display_client_inherit') }}</option>
+                  <option :value="true">{{ $t('config.macos_display_client_hidpi') }}</option>
+                  <option :value="false">{{ $t('config.macos_display_client_native') }}</option>
+                </select>
               </td>
               <td class="text-end">
                 <button
@@ -327,7 +367,13 @@ function removeClientOverride(index) {
 
 <style scoped>
 .dimension-col {
-  width: 9rem;
+  width: 17rem;
+  min-width: 15rem;
+}
+
+.scaling-col {
+  width: 11rem;
+  min-width: 10rem;
 }
 
 .action-col {

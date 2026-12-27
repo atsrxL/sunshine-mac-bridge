@@ -5,6 +5,7 @@ import XCTest
 
 private final class ConfigFakeDriver: OutputDriver {
     var allocations = 0
+    var reconfigures = 0
     var restores = 0
     var lastTarget: Target?
     var lastDisconnectPhysical: Bool?
@@ -15,6 +16,14 @@ private final class ConfigFakeDriver: OutputDriver {
         lastDisconnectPhysical = disconnectPhysical
         return UInt32(allocations)
     }
+
+    func reconfigure(_ target: Target, from previous: Target, deadline: Double) throws -> UInt32 {
+        reconfigures += 1
+        lastTarget = target
+        return UInt32(max(1, allocations))
+    }
+
+    func syncMode(_ id: UInt32, current target: Target) throws -> Target? { nil }
 
     func check(_ id: UInt32, _ target: Target) -> Bool { true }
 
@@ -50,6 +59,7 @@ final class DisplayConfigTests: XCTestCase {
         let prefs = Preferences()
         XCTAssertFalse(prefs.paused)
         XCTAssertFalse(prefs.disconnectPhysical)
+        XCTAssertTrue(prefs.jumpExclusive)
         XCTAssertEqual(prefs.width, 0)
         XCTAssertEqual(prefs.height, 0)
         XCTAssertEqual(prefs.fps, 60)
@@ -180,13 +190,16 @@ final class DisplayConfigTests: XCTestCase {
         let ipad = try prefs.resolve(Request(op: .prepare, session: "s", width: 1920, height: 1080, fps: 120, client: "iPad"))
         XCTAssertEqual(ipad, Target(width: 3040, height: 1904, hz: 120, hiDPI: false))
 
-        // Named client override rescues odd native client resolution.
+        // A fixed size overrides the native request, including odd pixel counts.
         let ipadOdd = try prefs.resolve(Request(op: .prepare, session: "s", width: 1179, height: 2556, fps: 60, client: "iPad"))
         XCTAssertEqual(ipadOdd, Target(width: 3040, height: 1904, hz: 120, hiDPI: false))
 
         // Per-client 0x0 override bypasses global fixed resolution and follows the client's requested size.
         let follow = try prefs.resolve(Request(op: .prepare, session: "s", width: 1920, height: 1080, fps: 60, client: "FollowMe"))
         XCTAssertEqual(follow, Target(width: 1920, height: 1080, hz: 120, hiDPI: false))
+
+        let native = try prefs.resolve(Request(op: .prepare, session: "s", width: 1179, height: 2557, client: "FollowMe"))
+        XCTAssertEqual(native, Target(width: 1178, height: 2556, hz: 120, hiDPI: false))
 
         // Per-client 0x0 with missing request dimensions falls back to 3040x1904.
         let followFallback = try prefs.resolve(Request(op: .prepare, session: "s", width: 0, height: 0, fps: 0, client: "FollowMe"))
@@ -208,6 +221,27 @@ final class DisplayConfigTests: XCTestCase {
             try prefs.resolve(Request(op: .prepare, session: "s")),
             Target(width: 3040, height: 1904, hz: 120, hiDPI: false)
         )
+    }
+
+    /// @brief Round-trip explicit 1×, 2× and inherited scales through both supported settings shapes.
+    func testClientScaleRoundTripAndInheritance() throws {
+        var prefs = Preferences(width: 2560, height: 1440, fps: 120)
+        try prefs.update(client: "Tablet", target: Target(width: 1920, height: 1080, hiDPI: false))
+        try prefs.update(client: "Phone", resolution: Resolution(width: 0, height: 0, hiDPI: true))
+        try prefs.update(client: "Legacy", resolution: Resolution(width: 1280, height: 720))
+        let apiData = try JSONEncoder().encode(prefs.displayConfig)
+        XCTAssertEqual(try JSONDecoder().decode(Preferences.self, from: apiData), prefs)
+        XCTAssertEqual(try Preferences(config: JSONDecoder().decode(DisplayConfig.self, from: apiData)), prefs)
+        XCTAssertEqual(try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs)), prefs)
+        for global in [true, false] {
+            prefs.hiDPI = global
+            var request = Request(op: .prepare, session: "s", width: 1440, height: 2560, client: "Tablet")
+            XCTAssertEqual(try prefs.resolve(request), Target(width: 1920, height: 1080, hz: 120, hiDPI: false))
+            request.client = "Phone"
+            XCTAssertEqual(try prefs.resolve(request), Target(width: 1440, height: 2560, hz: 120, hiDPI: true))
+            request.client = "Legacy"
+            XCTAssertEqual(try prefs.resolve(request), Target(width: 1280, height: 720, hz: 120, hiDPI: global))
+        }
     }
 
     func testDisconnectPhysicalSwitchReachesOutputDriver() throws {
@@ -245,6 +279,7 @@ final class DisplayConfigTests: XCTestCase {
         let migrated = try paths.readPreferences()
         XCTAssertTrue(migrated.paused)
         XCTAssertFalse(migrated.disconnectPhysical)
+        XCTAssertTrue(migrated.jumpExclusive)
         XCTAssertEqual(migrated.width, 0)
         XCTAssertEqual(migrated.height, 0)
         XCTAssertEqual(migrated.fps, 60)

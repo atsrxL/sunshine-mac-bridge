@@ -17,9 +17,9 @@
 #include "src/platform/macos/av_img_t.h"
 #include "src/platform/macos/av_video.h"
 #include "src/platform/macos/display_bridge.h"
-#include "src/platform/macos/sck_video.h"
 #include "src/platform/macos/misc.h"
 #include "src/platform/macos/nv12_zero_device.h"
+#include "src/platform/macos/sck_video.h"
 
 // Avoid conflict between AVFoundation and libavutil both defining AVMediaType
 /**
@@ -50,14 +50,20 @@ namespace platf {
       return display_id;
     }
 
-    /// @brief Reject disconnected and mirrored outputs before accepting their frames.
+    /// @brief Accept only the verified virtual main display, including an approved mirror source.
     /// @param id Requested display identifier.
     /// @return Whether the current, active output is the bridge target.
     bool bridge_display_ready(CGDirectDisplayID id) {
       // CGDirectDisplayID can be reused after hot-unplug. Match the bridge descriptor too.
-      return id && id == display_bridge::target() && CGDisplayIsOnline(id) && CGDisplayIsActive(id) &&
-             !CGDisplayIsInMirrorSet(id) && CGDisplayVendorNumber(id) == 0x5344 &&
-             CGDisplayModelNumber(id) == 0x4247 && CGDisplaySerialNumber(id) == 0x53444201;
+      if (!id || id != display_bridge::target() || id != CGMainDisplayID() || !CGDisplayIsOnline(id) || !CGDisplayIsActive(id) || CGDisplayMirrorsDisplay(id) || CGDisplayVendorNumber(id) != 0x5344 || CGDisplayModelNumber(id) != 0x4247) {
+        return false;
+      }
+      const auto serial = CGDisplaySerialNumber(id);
+      if (serial != 0x53444201 && serial != 0x53444202) {
+        return false;
+      }
+      const auto sink = display_bridge::mirror_sink();
+      return sink ? CGDisplayIsInMirrorSet(id) && CGDisplayIsOnline(sink) && CGDisplayIsInMirrorSet(sink) && CGDisplayMirrorsDisplay(sink) == id : !CGDisplayIsInMirrorSet(id);
     }
 
     OSType videotoolbox_pixel_format(const video::config_t &config) {
@@ -71,6 +77,8 @@ namespace platf {
    */
   struct av_display_t: public display_t {
     bool bridged {};  ///< This capture object is pinned to the bridge output.
+    uint64_t bridge_mode_gen {};  ///< Bridge mode generation observed when this display was initialized.
+    uint64_t bridge_cg_seq {};  ///< CoreGraphics reconfiguration counter observed when this display was initialized.
     AVVideo *av_capture {};  ///< AV capture.
     CGDirectDisplayID display_id {};  ///< Display ID.
     std::unique_ptr<display_device::DisplayPowerGuardInterface> display_power_guard;  ///< Display power guard.
@@ -81,12 +89,16 @@ namespace platf {
 
     /// @brief Run the selected source to completion without exposing caller state to late SCK completions.
     /// @param frame Consumer of samples or idle notifications.
+    /// @param expected_gen Bridge mode generation expected while capturing.
+    /// @param expected_cg_seq CoreGraphics reconfiguration sequence expected while capturing.
     /// @return Whether the consumer requested normal completion.
-    bool read_frames(FrameCallbackBlock frame) {
+    bool read_frames(FrameCallbackBlock frame, uint64_t expected_gen, uint64_t expected_cg_seq) {
       if (bridged) {
         return [(SDBScreenVideo *) av_capture readFrames:frame
                                               whileValid:^bool {
-                                                return bridge_display_ready(display_id);
+                                                return bridge_display_ready(display_id) &&
+                                                       display_bridge::mode_generation() == expected_gen &&
+                                                       display_bridge::cg_reconfig_seq() == expected_cg_seq;
                                               }];
       }
       auto signal = [av_capture capture:frame];
@@ -102,54 +114,86 @@ namespace platf {
         return capture_e::error;
       }
       __block bool first_frame = true;
-      const bool ok = read_frames(^(CMSampleBufferRef sampleBuffer) {
-        if (!sampleBuffer) {
-          // VideoToolbox uses the parallel capture queue. Poll its lifecycle without enqueuing a frame.
-          return push_captured_image_cb(nullptr, false);
-        }
-        if (bridged && first_frame) {
-          BOOST_LOG(info) << "Display bridge first capture frame, display " << display_id
-                          << " (ScreenCaptureKit 420v " << CVPixelBufferGetWidth(CMSampleBufferGetImageBuffer(sampleBuffer))
-                          << 'x' << CVPixelBufferGetHeight(CMSampleBufferGetImageBuffer(sampleBuffer)) << ')';
-          first_frame = false;
-        }
-        auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
-        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
+      auto expected_cg_seq = bridge_cg_seq;
+      __block int benign_reconfig_restarts = 0;
+      for (;;) {
+        const bool ok = read_frames(
+          ^(CMSampleBufferRef sampleBuffer) {
+            if (!sampleBuffer) {
+              // VideoToolbox uses the parallel capture queue. Poll its lifecycle without enqueuing a frame.
+              return push_captured_image_cb(nullptr, false);
+            }
+            benign_reconfig_restarts = 0;
+            if (bridged && first_frame) {
+              BOOST_LOG(info) << "Display bridge first capture frame, display " << display_id
+                              << " (ScreenCaptureKit 420v " << CVPixelBufferGetWidth(CMSampleBufferGetImageBuffer(sampleBuffer))
+                              << 'x' << CVPixelBufferGetHeight(CMSampleBufferGetImageBuffer(sampleBuffer)) << ')';
+              first_frame = false;
+            }
+            auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
+            auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
 
-        std::shared_ptr<img_t> img_out;
-        if (!pull_free_image_cb(img_out)) {
-          // got interrupt signal
-          // returning false here stops capture backend
-          return false;
-        }
-        auto av_img = std::static_pointer_cast<av_img_t>(img_out);
+            std::shared_ptr<img_t> img_out;
+            if (!pull_free_image_cb(img_out)) {
+              // got interrupt signal
+              // returning false here stops capture backend
+              return false;
+            }
+            auto av_img = std::static_pointer_cast<av_img_t>(img_out);
 
-        auto old_data_retainer = std::make_shared<temp_retain_av_img_t>(
-          av_img->sample_buffer,
-          av_img->pixel_buffer,
-          img_out->data
+            auto old_data_retainer = std::make_shared<temp_retain_av_img_t>(
+              av_img->sample_buffer,
+              av_img->pixel_buffer,
+              img_out->data
+            );
+
+            av_img->sample_buffer = new_sample_buffer;
+            av_img->pixel_buffer = new_pixel_buffer;
+            img_out->data = new_pixel_buffer->data();
+
+            img_out->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
+            img_out->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
+            img_out->row_pitch = (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
+            img_out->pixel_pitch = img_out->row_pitch / img_out->width;
+
+            old_data_retainer = nullptr;
+
+            if (!push_captured_image_cb(std::move(img_out), true)) {
+              // got interrupt signal
+              // returning false here stops capture backend
+              return false;
+            }
+
+            return true;
+          },
+          bridge_mode_gen,
+          expected_cg_seq
         );
-
-        av_img->sample_buffer = new_sample_buffer;
-        av_img->pixel_buffer = new_pixel_buffer;
-        img_out->data = new_pixel_buffer->data();
-
-        img_out->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
-        img_out->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
-        img_out->row_pitch = (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
-        img_out->pixel_pitch = img_out->row_pitch / img_out->width;
-
-        old_data_retainer = nullptr;
-
-        if (!push_captured_image_cb(std::move(img_out), true)) {
-          // got interrupt signal
-          // returning false here stops capture backend
-          return false;
+        if (ok) {
+          return capture_e::ok;
         }
-
-        return true;
-      });
-      return ok ? capture_e::ok : capture_e::error;
+        if (!bridged) {
+          return capture_e::error;
+        }
+        // During shutdown the last encoder can already have released the
+        // capture queue. Avoid a second IPC wait ahead of display restore.
+        if (!push_captured_image_cb(nullptr, false)) {
+          return capture_e::ok;
+        }
+        const auto sync = display_bridge::sync_mode(bridge_mode_gen);
+        if (sync == display_bridge::sync_status_e::reinit) {
+          BOOST_LOG(info) << "Display bridge mode changed; reinitializing capture"sv;
+          return capture_e::reinit;
+        }
+        const auto current_cg_seq = display_bridge::cg_reconfig_seq();
+        if (sync == display_bridge::sync_status_e::unchanged && current_cg_seq != expected_cg_seq && bridge_display_ready(display_id) && benign_reconfig_restarts < 3) {
+          expected_cg_seq = current_cg_seq;
+          ++benign_reconfig_restarts;
+          BOOST_LOG(debug) << "Display bridge observed non-mode display notification; continuing capture"sv;
+          continue;
+        }
+        return capture_e::error;
+      }
     }
 
     /**
@@ -202,32 +246,36 @@ namespace platf {
         return 1;
       }
 
-      const bool ok = read_frames(^(CMSampleBufferRef sampleBuffer) {
-        auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
-        auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
+      const bool ok = read_frames(
+        ^(CMSampleBufferRef sampleBuffer) {
+          auto new_sample_buffer = std::make_shared<av_sample_buf_t>(sampleBuffer);
+          auto new_pixel_buffer = std::make_shared<av_pixel_buf_t>(new_sample_buffer->buf);
 
-        auto av_img = (av_img_t *) img;
+          auto av_img = (av_img_t *) img;
 
-        auto old_data_retainer = std::make_shared<temp_retain_av_img_t>(
-          av_img->sample_buffer,
-          av_img->pixel_buffer,
-          img->data
-        );
+          auto old_data_retainer = std::make_shared<temp_retain_av_img_t>(
+            av_img->sample_buffer,
+            av_img->pixel_buffer,
+            img->data
+          );
 
-        av_img->sample_buffer = new_sample_buffer;
-        av_img->pixel_buffer = new_pixel_buffer;
-        img->data = new_pixel_buffer->data();
+          av_img->sample_buffer = new_sample_buffer;
+          av_img->pixel_buffer = new_pixel_buffer;
+          img->data = new_pixel_buffer->data();
 
-        img->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
-        img->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
-        img->row_pitch = (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
-        img->pixel_pitch = img->row_pitch / img->width;
+          img->width = (int) CVPixelBufferGetWidth(new_pixel_buffer->buf);
+          img->height = (int) CVPixelBufferGetHeight(new_pixel_buffer->buf);
+          img->row_pitch = (int) CVPixelBufferGetBytesPerRow(new_pixel_buffer->buf);
+          img->pixel_pitch = img->row_pitch / img->width;
 
-        old_data_retainer = nullptr;
+          old_data_retainer = nullptr;
 
-        // returning false here stops capture backend
-        return false;
-      });
+          // returning false here stops capture backend
+          return false;
+        },
+        bridge_mode_gen,
+        bridged ? display_bridge::cg_reconfig_seq() : 0
+      );
       return ok ? 0 : 1;
     }
 
@@ -266,6 +314,11 @@ namespace platf {
     if (bridged && hwdevice_type != platf::mem_type_e::videotoolbox) {
       return nullptr;
     }
+    if (bridged) {
+      display_bridge::wait_for_reconfigure();
+    }
+    const auto bridge_mode_gen = bridged ? display_bridge::mode_generation() : 0;
+    const auto bridge_cg_seq = bridged ? display_bridge::cg_reconfig_seq() : 0;
     const auto target = bridged ? display_bridge::target() : 0;
     if (bridged && !bridge_display_ready(target)) {
       BOOST_LOG(error) << "Display bridge target unavailable: " << target;
@@ -273,6 +326,8 @@ namespace platf {
     }
     auto display = std::make_shared<av_display_t>();
     display->bridged = bridged;
+    display->bridge_mode_gen = bridge_mode_gen;
+    display->bridge_cg_seq = bridge_cg_seq;
 
     BOOST_LOG(debug) << "Waking display for capture selector ["sv << display_name << ']';
     if (!bridged && !display_device::wake_display(display_name, 1s)) {

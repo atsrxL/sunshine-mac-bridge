@@ -1604,8 +1604,31 @@ namespace nvhttp {
     }
     const auto launch_session = make_launch_session(host_audio, https_server_t::client(*response), args);
 #ifdef __APPLE__
+    // Check encryption, pending handshakes and display policy before displacing
+    // a working session. A provisional join leaves the original display intact.
     if (!prepare_bridge(*launch_session, tree, "root.resume", request)) {
       return;
+    }
+    if (launch_session->bridge && !launch_session->bridge->prepared && rtsp_stream::is_sole_session_for_cert(launch_session->client_cert)) {
+      const auto [current_w, current_h] = display_bridge::video_size();
+      const bool resolution_changed =
+        launch_session->width > 0 && launch_session->height > 0 &&
+        (launch_session->width != current_w || launch_session->height != current_h);
+      if (resolution_changed) {
+        BOOST_LOG(info) << "Replacing active session for client ["sv << launch_session->client_name
+                        << "] to apply new resume resolution "sv
+                        << launch_session->width << 'x' << launch_session->height;
+        launch_session->bridge.reset();
+        rtsp_stream::replace_sessions_for_cert_unlocked(launch_session->client_cert);
+        no_active_sessions = rtsp_stream::session_count() == 0;
+        if (no_active_sessions && args.find("localAudioPlayMode"s) != std::end(args)) {
+          host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
+          launch_session->host_audio = host_audio;
+        }
+        if (!prepare_bridge(*launch_session, tree, "root.resume", request)) {
+          return;
+        }
+      }
     }
     no_active_sessions |= launch_session->bridge && launch_session->bridge->prepared;
 #endif

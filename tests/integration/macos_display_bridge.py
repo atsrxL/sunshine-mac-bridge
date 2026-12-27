@@ -18,6 +18,7 @@ DRIVER = r"""
 #import <Foundation/Foundation.h>
 #include "display_bridge.h"
 #include <cassert>
+#include <fstream>
 #include <thread>
 
 #include <pwd.h>
@@ -46,17 +47,81 @@ int main(int argc, char **argv) {
     return 0;
   }
   assert(enabled());
+  if (kind == "deferred" || kind == "deferred-fixed" || kind == "deferred-reject") {
+    auto claim = lease::acquire(0, 0, 0, false, argv[2]);
+    assert(claim && claim->prepared && target() == 73);
+    assert(claim->confirm(1516, 1904, 60, false) == (kind != "deferred-reject"));
+    if (kind == "deferred") {
+      assert(video_size() == std::make_pair(1516, 1904) && target() == 88);
+    } else if (kind == "deferred-fixed") {
+      assert(video_size() == std::make_pair(1600, 1002) && target() == 73);
+    }
+    return 0;
+  }
   auto a = lease::acquire(3040, 1904, 60000, false, argv[2]);
   if (kind == "reject") {
     assert(!a && !target());
     return 0;
   }
   assert(a && a->prepared && target() == 73);
+  const auto original = a->resize_token;
+  assert(can_resize(original) && !can_resize(0));
+  assert(!owns_generation("") && !owns_generation("retired"));
+  std::string generation;
+  std::ifstream("fixture-generation") >> generation;
+  assert(owns_generation(generation));
+  const auto resize = [original](int w, int h) { return reconfigure(original, w, h); };
   if (kind == "confirm-fails") {
     assert(!a->confirm(3040, 1904, 60, false));
     return 0;
   }
   assert(a->confirm(3040, 1904, 60, false));
+  if (kind == "remembered") {
+    assert(video_size() == std::make_pair(1488, 2266));
+    const auto before = mode_generation();
+    assert(sync_mode(before) == sync_status_e::reinit);
+    assert(video_size() == std::make_pair(1488, 2266));
+    return 0;
+  }
+  if (kind == "dynamic") {
+    assert(mirror_sink() == 3);
+    const auto g0 = mode_generation();
+    assert(video_size() == std::make_pair(3040, 1904));
+    // Even a same-size request is remembered by the bridge without restarting capture.
+    assert(resize(3040, 1904));
+    assert(mode_generation() == g0);
+    // A fixed size can also return the original mode for a different request.
+    assert(resize(1516, 1904));
+    assert(mode_generation() == g0 && video_size() == std::make_pair(3040, 1904));
+    // Reject invalid dimensions locally.
+    assert(!resize(0, 1080) && !resize(1920, -2));
+    // Reconfigure rotates 3040x1904 -> 1904x3040 and can move display ID.
+    assert(resize(1904, 3040));
+    assert(!mirror_sink());
+    const auto g1 = mode_generation();
+    assert(g1 > g0 && target() == 88 && video_size() == std::make_pair(1904, 3040));
+    // sync_mode sees generation already advanced relative to g0 without IPC.
+    assert(sync_mode(g0) == sync_status_e::reinit);
+    // sync_mode at current generation queries bridge: unchanged, then external change, then invalid.
+    assert(sync_mode(g1) == sync_status_e::unchanged);
+    assert(sync_mode(g1) == sync_status_e::reinit);
+    const auto g2 = mode_generation();
+    assert(g2 > g1 && target() == 88 && video_size() == std::make_pair(2560, 1440));
+    assert(sync_mode(g2) == sync_status_e::invalid);
+    // Multi-owner rejects client-driven reconfigure.
+    auto b = lease::acquire(2560, 1440, 60, false, "");
+    assert(b && !b->prepared && !can_resize(original) && !can_resize(b->resize_token));
+    assert(!resize(1920, 1080));
+    b.reset();
+    assert(can_resize(original));
+    // Bridge rejection keeps existing target and size intact.
+    assert(!resize(1920, 1080));
+    assert(target() == 88 && video_size() == std::make_pair(2560, 1440));
+    wait_for_reconfigure();
+    a.reset();
+    assert(!target());
+    return 0;
+  }
   if (kind == "retry") {
     a.reset();
     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -69,11 +134,19 @@ int main(int argc, char **argv) {
   assert(!b->confirm(3040, 1904, 120, false));
   assert(!b->confirm(3040, 1904, 60, true));
   a.reset();
+  assert(!can_resize(original) && !can_resize(b->resize_token));
+  assert(!resize(3040, 1904));
   assert(target() == 73 && b->confirm(3040, 1904, 60, false));
   b.reset();
   assert(!target());
   auto c = lease::acquire(0, 0, 0, false, "");
   assert(c && c->prepared && c->confirm(1920, 1080, 60, false));
+  assert(can_resize(c->resize_token) && !can_resize(original));
+  assert(!owns_generation(generation));
+  std::ifstream("fixture-generation") >> generation;
+  assert(owns_generation(generation));
+  // Late callbacks must fail even when the new session uses the same display ID and size.
+  assert(!resize(1920, 1080) && !resize(1080, 1920));
 }
 """
 
@@ -105,13 +178,28 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                         assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", r[k])
                     if op == "prepare":
                         if generations and r["session"] == generations[-1]:
-                            assert (r["width"], r["height"], r["fps"]) == (1920, 1080, 60)
-                        elif generations:
-                            assert r["session"] != generations[-1] and r["width"] == r["height"] == r["fps"] == 0
+                            if case == "dynamic":
+                                assert (r["width"], r["height"], r["fps"]) == (2560, 1440, 60)
+                            else:
+                                assert (r["width"], r["height"], r["fps"]) == (1920, 1080, 60)
+                        elif generations or case.startswith("deferred"):
+                            assert r["session"] not in generations and r["width"] == r["height"] == r["fps"] == 0
                         else:
                             assert (r["width"], r["height"], r["fps"]) == (3040, 1904, 60000)
                         assert r["hdr"] is False and r["client"] == (expected_name if not generations else "")
+                        assert r["rememberMode"] is bool(generations or not name or expected_name)
                         generations.append(r["session"])
+                        Path("fixture-generation").write_text(r["session"])
+                    elif op == "reconfigure":
+                        if case.startswith("deferred"):
+                            assert (r["width"], r["height"]) == (1516, 1904)
+                        elif len(generations) > 1:
+                            assert (r["width"], r["height"]) == (1920, 1080)
+                        assert set(r) == {"v", "id", "session", "op", "width", "height"}
+                        assert r["session"] == generations[-1]
+                    elif op == "sync":
+                        assert set(r) == {"v", "id", "session", "op"}
+                        assert r["session"] == generations[-1]
                     else:
                         if op == "confirm":
                             assert r.pop("fps") == (120 if mutation == "too-fast" else 60)
@@ -120,6 +208,10 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                     reply = {"v": 1, "id": r["id"], "ok": True}
                     if op != "restore":
                         reply["display"] = 73
+                    if mutation == "mirror-switch":
+                        # Sync waits behind the physical mirror transaction in the same Swift queue.
+                        time.sleep(2.1)
+                        reply.update(display=88, width=1904, height=3040, fps=60, hiDPI=True, generation=2)
                     if mutation == "too-fast":
                         reply["ok"] = False
                     if isinstance(mutation, dict):
@@ -130,7 +222,7 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                     if mutation == "extra":
                         payload += b"\n{}"
                     if mutation == "stall":
-                        time.sleep(8.3 if op == "prepare" else 1.8)
+                        time.sleep(11.8 if op == "prepare" else 1.8)
                         conn.settimeout(0.1)
                         assert conn.recv(1) == b""  # The client's deadline closed the socket.
                         continue
@@ -165,11 +257,39 @@ def main():
                         "-framework", "AppKit", "-o", exe], check=True)
         try:
             steps = [("prepare", "limit"), ("confirm", None), ("prepare", None), ("confirm", "too-fast"), ("confirm", None),
-                     ("restore", None), ("prepare", None), ("confirm", None), ("restore", None)]
+                     ("restore", None), ("prepare", None), ("confirm", None),
+                     ("reconfigure", dict(width=1920, height=1080)), ("restore", None)]
+            for case, result in [
+                ("deferred", dict(width=1516, height=1904, display=88, generation=2)),
+                ("deferred-fixed", dict(width=1600, height=1002, generation=1)),
+                ("deferred-reject", dict(ok=False, error="unsupported_dimensions")),
+            ]:
+                initial = dict(width=1600, height=1002, generation=1) if case == "deferred-fixed" else dict(width=3040, height=1904, generation=1)
+                run(work, exe, case, [("prepare", initial), ("confirm", initial),
+                                      ("reconfigure", result), ("restore", None)], "Tablet", "Tablet")
             run(work, exe, "ok", steps, "平板", "平板")
             run(work, exe, "ok", steps, "é" * 64, "é" * 64)
             run(work, exe, "ok", steps, "é" * 65)
             run(work, exe, "ok", steps, "bad\nname")
+            dynamic_steps = [
+                ("prepare", {"display": 73, "mirrorSink": 3, "width": 3040, "height": 1904, "fps": 60, "hiDPI": True, "generation": 1}),
+                ("confirm", {"display": 73, "mirrorSink": 3, "width": 3040, "height": 1904, "fps": 60, "hiDPI": True, "generation": 1}),
+                ("reconfigure", {"display": 73, "mirrorSink": 3, "width": 3040, "height": 1904, "generation": 1}),
+                ("reconfigure", {"display": 73, "mirrorSink": 3, "width": 3040, "height": 1904, "generation": 1}),
+                ("reconfigure", {"display": 88, "width": 1904, "height": 3040, "fps": 60, "hiDPI": True, "generation": 2}),
+                ("sync", "mirror-switch"),
+                ("sync", {"display": 88, "width": 2560, "height": 1440, "fps": 60, "hiDPI": True, "generation": 3}),
+                ("sync", {"ok": False, "error": "display_changed"}),
+                ("prepare", {"display": 88, "width": 2560, "height": 1440, "fps": 60, "hiDPI": True, "generation": 3}),
+                ("reconfigure", {"ok": False, "error": "virtual_reconfigure"}),
+                ("restore", None),
+            ]
+            run(work, exe, "dynamic", dynamic_steps, "roth", "roth")
+            remembered = dict(width=1488, height=2266, fps=60, hiDPI=False, generation=1)
+            run(work, exe, "remembered", [
+                ("prepare", remembered), ("confirm", remembered),
+                ("sync", dict(remembered, hiDPI=True, generation=2)), ("restore", None),
+            ], "Tablet", "Tablet")
             run(work, exe, "retry", [("prepare", None), ("confirm", None),
                                      ("restore", "close"), ("restore", None)])
             run(work, exe, "off", [])
@@ -179,6 +299,7 @@ def main():
             root.chmod(0o700)
             for bad in ["oversize", "extra", "close", "stall", {"id": "old"}, {"v": 2}, {"v": True},
                         {"ok": False, "error": "busy"}, {"ok": 1}, {"display": 0},
+                        {"mirrorSink": 73}, {"mirrorSink": True}, {"mirrorSink": 0},
                         {"display": 2**32}, {"display": -1}, {"display": True}, {"display": 73.1}]:
                 run(work, exe, "reject", [("prepare", bad), ("restore", None)])
             for bad in ["stall", {"display": 72}]:

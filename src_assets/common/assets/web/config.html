@@ -554,8 +554,10 @@
         const clients = Array.isArray(source.clients)
           ? source.clients.map((client) => ({
               name: typeof client?.name === "string" ? client.name : "",
-              width: Number.isFinite(Number(client?.width)) ? Math.trunc(Number(client.width)) : 3040,
-              height: Number.isFinite(Number(client?.height)) ? Math.trunc(Number(client.height)) : 1904,
+              sizeMode: client?.inheritResolution === true ? "inherit" : (client?.width || client?.height ? "fixed" : "follow"),
+              width: Number.isFinite(Number(client?.width)) ? Math.trunc(Number(client.width)) : 0,
+              height: Number.isFinite(Number(client?.height)) ? Math.trunc(Number(client.height)) : 0,
+              hiDPI: typeof client?.hiDPI === "boolean" ? client.hiDPI : null,
             }))
           : [];
         const rawWidth = Number(source.width);
@@ -564,6 +566,7 @@
         return {
           enabled: source.enabled !== false,
           disconnectPhysical: Boolean(source.disconnectPhysical),
+          jumpExclusive: source.jumpExclusive !== false,
           width: Number.isFinite(rawWidth) ? Math.trunc(rawWidth) : 0,
           height: Number.isFinite(rawHeight) ? Math.trunc(rawHeight) : 0,
           fps: rawFps === 120 ? 120 : 60,
@@ -633,9 +636,10 @@
           }
           seenNames.add(name);
 
-          const clientWidth = this.parseStrictInteger(entry?.width);
-          const clientHeight = this.parseStrictInteger(entry?.height);
-          if (!this.isValidDisplayDimensions(clientWidth, clientHeight)) {
+          const fixed = entry.sizeMode === "fixed";
+          const clientWidth = fixed ? this.parseStrictInteger(entry.width) : 0;
+          const clientHeight = fixed ? this.parseStrictInteger(entry.height) : 0;
+          if ((fixed && clientWidth === 0) || !this.isValidDisplayDimensions(clientWidth, clientHeight)) {
             return { error: this.$t("config.macos_display_err_client_dimensions", { name }) };
           }
 
@@ -643,6 +647,8 @@
             name,
             width: clientWidth,
             height: clientHeight,
+            ...(entry.sizeMode === "inherit" ? { inheritResolution: true } : {}),
+            ...(typeof entry.hiDPI === "boolean" ? { hiDPI: entry.hiDPI } : {}),
           });
         }
 
@@ -650,6 +656,7 @@
           payload: {
             enabled: Boolean(cfg.enabled),
             disconnectPhysical: Boolean(cfg.disconnectPhysical),
+            jumpExclusive: cfg.jumpExclusive !== false,
             width,
             height,
             fps,
@@ -687,6 +694,7 @@
               options: {},
               searchOptions: [
                 { key: "macos_display_enabled", label: this.$t("config.macos_display_enabled") },
+                { key: "macos_display_jump_exclusive", label: this.$t("config.macos_display_jump_exclusive") },
                 { key: "macos_display_disconnect_physical", label: this.$t("config.macos_display_disconnect_physical") },
                 { key: "macos_display_resolution_mode", label: this.$t("config.macos_display_resolution") },
                 { key: "macos_display_fps", label: this.$t("config.macos_display_fps") },

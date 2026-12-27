@@ -4,11 +4,14 @@
  */
 
 // standard includes
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <queue>
+#include <thread>
 #include <utility>
 
 // lib includes
@@ -30,6 +33,9 @@ extern "C" {
 #include "logging.h"
 #include "network.h"
 #include "platform/common.h"
+#ifdef __APPLE__
+  #include "platform/macos/display_bridge.h"
+#endif
 #include "process.h"
 #include "stream.h"
 #include "sync.h"
@@ -53,6 +59,8 @@ constexpr int IDX_SET_MOTION_EVENT = 13;  ///< Control-stream message index for 
 constexpr int IDX_SET_RGB_LED = 14;  ///< Control-stream message index for set rgb led.
 constexpr int IDX_SET_ADAPTIVE_TRIGGERS = 15;  ///< Control-stream message index for set adaptive triggers.
 constexpr int IDX_SET_PLAYER_LEDS = 16;  ///< Control-stream message index for set player indicator LEDs.
+constexpr int IDX_DYNAMIC_PARAM_CHANGE = 17;  ///< Control-stream message index for dynamic parameter change (0x5506).
+constexpr int IDX_RESOLUTION_CHANGE = 18;  ///< Control-stream message index for resolution change notification (0x5507).
 
 static const short packetTypes[] = {
   0x0305,  // Start A
@@ -72,6 +80,8 @@ static const short packetTypes[] = {
   0x5502,  // Set RGB LED (Sunshine protocol extension)
   0x5503,  // Set Adaptive triggers (Sunshine protocol extension)
   0x5504,  // Set player indicator LEDs (Sunshine protocol extension)
+  0x5506,  // Dynamic parameter change (Sunshine protocol extension)
+  0x5507,  // Resolution change notification (Sunshine protocol extension)
 };
 
 namespace asio = boost::asio;
@@ -284,6 +294,18 @@ namespace stream {
     // Sunshine protocol extension
     SS_HDR_METADATA metadata;  ///< HDR10 metadata sent with the control message.
   };
+
+  /**
+   * @brief Control payload that notifies the client of a stream resolution change.
+   */
+  struct control_resolution_change_t {
+    control_header_v2 header;  ///< Control message header preceding this payload.
+
+    std::uint32_t width;  ///< New video width in pixels (little-endian).
+    std::uint32_t height;  ///< New video height in pixels (little-endian).
+  };
+
+  static_assert(sizeof(control_resolution_change_t) == 12, "Resolution change control message must be 12 bytes");
 
   /**
    * @brief Packed encrypted control-channel envelope.
@@ -548,9 +570,11 @@ namespace stream {
 
       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
+      safe::mail_raw_t::event_t<std::pair<std::uint32_t, std::uint32_t>> resolution_change_queue;  ///< Queue of resolution changes awaiting control-channel delivery.
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
 #ifdef __APPLE__
+    uint64_t resize_token {};  ///< Copied before startup, never dereference a retiring claim on ENet.
     std::unique_ptr<display_bridge::lease> bridge;  ///< Claim held until the video worker stops.
 #endif
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
@@ -735,6 +759,11 @@ namespace stream {
     // If we are using the encrypted control stream protocol, drop any messages that come off the wire unencrypted
     if (session->config.controlProtocolType == 13 && !reinjected && type != packetTypes[IDX_ENCRYPTED]) {
       BOOST_LOG(error) << "Dropping unencrypted message on encrypted control stream: "sv << util::hex(type).to_string_view();
+      return;
+    }
+
+    // Only authenticated control messages may change the shared host display.
+    if (type == packetTypes[IDX_DYNAMIC_PARAM_CHANGE] && !reinjected) {
       return;
     }
 
@@ -1160,6 +1189,189 @@ namespace stream {
   }
 
   /**
+   * @brief Parse and validate a 0x5506 client-to-host dynamic resolution change payload.
+   *
+   * Expects at least 12 bytes encoding three little-endian 32-bit integers:
+   * `param_type` (0 for resolution), `width`, and `height`. Odd dimensions are
+   * aligned down to the nearest even pixel for 4:2:0 capture and encoding.
+   *
+   * @param payload Control payload following `control_header_v2`.
+   * @return Validated `(width, height)` in pixels, or `std::nullopt` when invalid or unsupported.
+   */
+  std::optional<std::pair<int, int>> parse_dynamic_resolution_request(std::string_view payload) {
+    constexpr std::size_t wire_word_size = sizeof(std::uint32_t);
+    constexpr std::size_t min_resolution_payload = wire_word_size * 3;
+    constexpr int param_type_resolution = 0;
+    constexpr int min_width = 640;
+    constexpr int max_width = 7680;
+    constexpr int min_height = 480;
+    constexpr int max_height = 4320;
+    constexpr std::int64_t max_pixels = 16'777'216;
+
+    if (payload.size() < min_resolution_payload) {
+      return std::nullopt;
+    }
+
+    auto read_le_i32 = [&payload](std::size_t offset) -> std::int32_t {
+      const std::uint32_t raw =
+        static_cast<std::uint32_t>(static_cast<unsigned char>(payload[offset])) |
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(payload[offset + 1])) << 8) |
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(payload[offset + 2])) << 16) |
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(payload[offset + 3])) << 24);
+      std::int32_t value {};
+      std::memcpy(&value, &raw, sizeof(value));
+      return value;
+    };
+
+    const auto param_type = read_le_i32(0);
+    if (param_type != param_type_resolution) {
+      return std::nullopt;
+    }
+
+    const auto raw_width = read_le_i32(wire_word_size);
+    const auto raw_height = read_le_i32(wire_word_size * 2);
+    if (raw_width <= 0 || raw_height <= 0) {
+      return std::nullopt;
+    }
+
+    const int width = raw_width & ~1;
+    const int height = raw_height & ~1;
+    if (width < min_width || width > max_width || height < min_height || height > max_height || static_cast<std::int64_t>(width) * static_cast<std::int64_t>(height) > max_pixels) {
+      return std::nullopt;
+    }
+
+    return std::make_pair(width, height);
+  }
+
+  /**
+   * @brief Serialize a 0x5507 host-to-client resolution change control message.
+   *
+   * @param width New stream width in pixels.
+   * @param height New stream height in pixels.
+   * @return Packed plaintext control message bytes ready for `encode_control`.
+   */
+  std::array<std::uint8_t, sizeof(control_resolution_change_t)> encode_resolution_change_message(std::uint32_t width, std::uint32_t height) {
+    control_resolution_change_t plaintext {};
+    plaintext.header.type = util::endian::little<std::uint16_t>(packetTypes[IDX_RESOLUTION_CHANGE]);
+    plaintext.header.payloadLength = util::endian::little<std::uint16_t>(sizeof(control_resolution_change_t) - sizeof(control_header_v2));
+    plaintext.width = util::endian::little(width);
+    plaintext.height = util::endian::little(height);
+
+    std::array<std::uint8_t, sizeof(control_resolution_change_t)> bytes {};
+    std::memcpy(bytes.data(), &plaintext, sizeof(plaintext));
+    return bytes;
+  }
+
+#ifdef __APPLE__
+  namespace {
+    /**
+     * @brief Serialized, latest-wins background runner for client-requested virtual display resizes.
+     */
+    struct dynamic_resize_runner_t {
+      std::mutex mutex;  ///< Guards pending request state and worker lifecycle.
+
+      /// @brief A pending resize belongs to the claimant that sent it.
+      struct request_t {
+        uint64_t token;  ///< Original lease identity.
+        int width, height;  ///< Requested pixel dimensions.
+      };
+
+      std::optional<request_t> pending;  ///< Most recent eligible request.
+      bool running {};  ///< Whether a background resize thread is currently active.
+
+      /**
+       * @brief Queue a virtual display resize without blocking the ENet control thread.
+       *
+       * @param token Requesting lease identity.
+       * @param width Target display width in pixels.
+       * @param height Target display height in pixels.
+       */
+      void submit(uint64_t token, int width, int height) {
+        bool launch = false;
+        {
+          std::lock_guard lock(mutex);
+          if (!display_bridge::can_resize(token)) {
+            return;
+          }
+          pending = request_t {token, width, height};
+          if (!running) {
+            running = true;
+            launch = true;
+          }
+        }
+        if (!launch) {
+          return;
+        }
+        try {
+          std::thread([this] {
+            platf::set_thread_name("stream::resize");
+            for (;;) {
+              request_t next {};
+              {
+                std::lock_guard lock(mutex);
+                if (!pending) {
+                  running = false;
+                  return;
+                }
+                next = *pending;
+                pending.reset();
+              }
+              if (!display_bridge::reconfigure(next.token, next.width, next.height)) {
+                BOOST_LOG(warning) << "Dynamic virtual display reconfiguration rejected for "sv << next.width << 'x' << next.height;
+              }
+            }
+          }).detach();
+        } catch (const std::system_error &e) {
+          std::lock_guard lock(mutex);
+          pending.reset();
+          running = false;
+          BOOST_LOG(error) << "Couldn't start dynamic display resize worker: "sv << e.what();
+        }
+      }
+    };
+
+    /// @brief Outlive detached resize workers across process exit.
+    dynamic_resize_runner_t &dynamic_resize_runner() {
+      static auto *runner = new dynamic_resize_runner_t;
+      return *runner;
+    }
+  }  // namespace
+#endif
+
+  /**
+   * @brief Send a host-to-client stream resolution change notification over the control channel.
+   *
+   * @param session Active streaming session receiving the notification.
+   * @param width New stream width in pixels.
+   * @param height New stream height in pixels.
+   * @return 0 when the control message is queued; nonzero when no control peer is ready.
+   */
+  int send_resolution_change(session_t *session, std::uint32_t width, std::uint32_t height) {
+    if (!session->control.peer) {
+      BOOST_LOG(warning) << "Couldn't send resolution change, still waiting for PING from Moonlight"sv;
+      return -1;
+    }
+
+    const auto plaintext = encode_resolution_change_message(width, height);
+    std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(sizeof(plaintext)) + crypto::cipher::tag_size>
+      encrypted_payload;
+
+    auto payload = encode_control(
+      session,
+      std::string_view {reinterpret_cast<const char *>(plaintext.data()), plaintext.size()},
+      encrypted_payload
+    );
+    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
+      TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
+      BOOST_LOG(warning) << "Couldn't send resolution change to ["sv << addr << ':' << port << ']';
+      return -1;
+    }
+
+    BOOST_LOG(info) << "Sent resolution change notification: "sv << width << 'x' << height;
+    return 0;
+  }
+
+  /**
    * @brief Run the broadcast control-channel worker thread.
    *
    * @param server RTSP server instance handling the request.
@@ -1210,6 +1422,26 @@ namespace stream {
         << "lastFrame [" << lastFrame << ']';
 
       session->video.invalidate_ref_frames_events->raise(std::make_pair(firstFrame, lastFrame));
+    });
+
+    server->map(packetTypes[IDX_DYNAMIC_PARAM_CHANGE], [](session_t *session, const std::string_view &payload) {
+      BOOST_LOG(debug) << "type [IDX_DYNAMIC_PARAM_CHANGE]"sv;
+      const auto requested = parse_dynamic_resolution_request(payload);
+      if (!requested) {
+        BOOST_LOG(debug) << "Ignoring unsupported or invalid dynamic parameter payload ("sv << payload.size() << " bytes)"sv;
+        return;
+      }
+      const auto [new_width, new_height] = *requested;
+      BOOST_LOG(info) << "Client requested dynamic resolution change: "sv
+                      << session->config.monitor.width << 'x' << session->config.monitor.height
+                      << " -> "sv << new_width << 'x' << new_height;
+#ifdef __APPLE__
+      if (display_bridge::enabled()) {
+        dynamic_resize_runner().submit(session->resize_token, new_width, new_height);
+      }
+#else
+      (void) session;
+#endif
     });
 
     server->map(packetTypes[IDX_INPUT_DATA], [&](session_t *session, const std::string_view &payload) {
@@ -1369,6 +1601,16 @@ namespace stream {
               auto hdr_info = hdr_queue->pop();
 
               send_hdr_mode(session, std::move(hdr_info));
+            }
+
+            auto &resolution_change_queue = session->control.resolution_change_queue;
+            while (session->control.peer && resolution_change_queue->peek()) {
+              auto resolution = resolution_change_queue->pop();
+              if (resolution) {
+                session->config.monitor.width = static_cast<int>(resolution->first);
+                session->config.monitor.height = static_cast<int>(resolution->second);
+                send_resolution_change(session, resolution->first, resolution->second);
+              }
             }
           }
 
@@ -2218,12 +2460,19 @@ namespace stream {
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
       // The alternative is that Sunshine can never start another session until it's manually restarted.
-      auto task = []() {
-        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in 10 seconds."sv;
+      auto timeout = 10s;
+#ifdef __APPLE__
+      // A bounded display sync can precede the last owner's restore transaction.
+      if (session.bridge) {
+        timeout = 20s;
+      }
+#endif
+      auto task = [timeout]() {
+        BOOST_LOG(fatal) << "Hang detected! Session failed to terminate in "sv << timeout.count() << " seconds."sv;
         logging::log_flush();
         lifetime::debug_trap();
       };
-      auto force_kill = task_pool.pushDelayed(task, 10s).task_id;
+      auto force_kill = task_pool.pushDelayed(task, timeout).task_id;
       auto fg = util::fail_guard([&force_kill]() {
         // Cancel the kill task if we manage to return from this function
         task_pool.cancel(force_kill);
@@ -2330,6 +2579,7 @@ namespace stream {
       session->shutdown_event = mail->event<bool>(mail::shutdown);
 #ifdef __APPLE__
       session->bridge = std::move(launch_session.bridge);
+      session->resize_token = session->bridge ? session->bridge->resize_token : 0;
 #endif
       session->launch_session_id = launch_session.id;
       session->client_cert = launch_session.client_cert;
@@ -2340,6 +2590,7 @@ namespace stream {
       session->control.connect_data = launch_session.control_connect_data;
       session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
+      session->control.resolution_change_queue = mail->event<std::pair<std::uint32_t, std::uint32_t>>(mail::resolution_change);
       session->control.legacy_input_enc_iv = launch_session.iv;
       session->control.cipher = crypto::cipher::gcm_t {
         launch_session.gcm_key,

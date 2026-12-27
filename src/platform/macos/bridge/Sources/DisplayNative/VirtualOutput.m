@@ -3,6 +3,7 @@
  * @brief Runtime-checked virtual display ownership and sRGB assignment.
  */
 #import "DisplayNative.h"
+
 #import <ColorSync/ColorSync.h>
 
 // Selector declarations only. Older systems may omit the entire API.
@@ -27,10 +28,72 @@
 @end
 
 static const uint32_t vendor = 0x5344, product = 0x4247, serialNumber = 0x53444201;
+static const uint32_t maxDynamicWidth = 7680, maxDynamicHeight = 4320;
 static NSString *const profile = @"/System/Library/ColorSync/Profiles/sRGB Profile.icc";
+
+/// @brief Construct `CGVirtualDisplaySettings` for the requested pixel dimensions, refresh rate, and scaling.
+/// @param width Physical width in pixels.
+/// @param height Physical height in pixels.
+/// @param hz Refresh rate in Hz.
+/// @param hiDPI YES for 2x HiDPI scaling, NO for 1x native scaling.
+/// @return Configured settings object, or nil on allocation failure.
+static id<Settings> buildSettings(uint32_t width, uint32_t height, double hz, BOOL hiDPI) {
+  Class mode = NSClassFromString(@"CGVirtualDisplayMode");
+  id native = [(id<Mode>) [mode alloc] initWithWidth:width height:height refreshRate:hz];
+  if (!native) {
+    return nil;
+  }
+  id<Settings> settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
+  if (hiDPI) {
+    id logical = [(id<Mode>) [mode alloc] initWithWidth:width / 2 height:height / 2 refreshRate:hz];
+    if (!logical) {
+      return nil;
+    }
+    settings.hiDPI = 1;
+    settings.modes = @[logical, native];
+  } else {
+    settings.hiDPI = 0;
+    settings.modes = @[native];
+  }
+  return settings;
+}
+
+/// @brief Instantiate a `CGVirtualDisplay` with explicit maximum pixel bounds and apply initial settings.
+/// @param width Initial physical width in pixels.
+/// @param height Initial physical height in pixels.
+/// @param maxW Maximum supported width in pixels for future in-place reconfiguration.
+/// @param maxH Maximum supported height in pixels for future in-place reconfiguration.
+/// @param hz Initial refresh rate in Hz.
+/// @param hiDPI YES for 2x HiDPI scaling, NO for 1x native scaling.
+/// @param serial One of the two bridge identities used during a handoff.
+/// @param settings Pre-built `CGVirtualDisplaySettings` to apply immediately.
+/// @return Owned `CGVirtualDisplay`, or nil if WindowServer rejected the configuration.
+static id<Output> createVirtualOutput(uint32_t width, uint32_t height, uint32_t maxW, uint32_t maxH, double hz, BOOL hiDPI, uint32_t serial, id<Settings> settings) {
+  id<Descriptor> d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
+  double ppi = hiDPI ? 220.0 : 110.0;
+  d.name = hiDPI ? @"Sunshine Bridge HiDPI" : @"Sunshine Bridge";
+  d.queue = dispatch_get_main_queue();
+  d.vendorID = vendor;
+  d.productID = product;
+  d.serialNum = serial;
+  d.maxPixelsWide = maxW;
+  d.maxPixelsHigh = maxH;
+  d.sizeInMillimeters = CGSizeMake(width * 25.4 / ppi, height * 25.4 / ppi);
+  d.redPrimary = CGPointMake(0.64, 0.33);
+  d.greenPrimary = CGPointMake(0.30, 0.60);
+  d.bluePrimary = CGPointMake(0.15, 0.06);
+  d.whitePoint = CGPointMake(0.3127, 0.3290);
+
+  id<Output> output = [(id<Output>) [NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
+  if (!output || ![output applySettings:settings] || !output.displayID) {
+    return nil;
+  }
+  return output;
+}
 
 @implementation SDBOutput {
   id<Output> _owned;
+  uint32_t _serial;  ///< Exact descriptor serial for this display.
 }
 
 + (BOOL)available {
@@ -56,45 +119,38 @@ static NSString *const profile = @"/System/Library/ColorSync/Profiles/sRGB Profi
 }
 
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz hiDPI:(BOOL)hiDPI {
+  return [self initWithWidth:width height:height hz:hz hiDPI:hiDPI replacing:nil];
+}
+
+- (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz hiDPI:(BOOL)hiDPI replacing:(SDBOutput *)previous {
   self = [super init];
   if (!self || ![SDBOutput available] || width == 0 || height == 0 || hz <= 0 || (hiDPI && (width < 2 || height < 2))) {
     return nil;
   }
   @try {
-    id<Descriptor> d = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
-    double ppi = hiDPI ? 220.0 : 110.0;
-    d.name = hiDPI ? @"Sunshine Bridge HiDPI" : @"Sunshine Bridge";
-    d.queue = dispatch_get_main_queue();
-    d.vendorID = vendor;
-    d.productID = product;
-    d.serialNum = serialNumber;
-    d.maxPixelsWide = width;
-    d.maxPixelsHigh = height;
-    d.sizeInMillimeters = CGSizeMake(width * 25.4 / ppi, height * 25.4 / ppi);
-    d.redPrimary = CGPointMake(0.64, 0.33);
-    d.greenPrimary = CGPointMake(0.30, 0.60);
-    d.bluePrimary = CGPointMake(0.15, 0.06);
-    d.whitePoint = CGPointMake(0.3127, 0.3290);
-
-    Class mode = NSClassFromString(@"CGVirtualDisplayMode");
-    id native = [(id<Mode>) [mode alloc] initWithWidth:width height:height refreshRate:hz];
-    if (!native) {
+    id<Settings> settings = buildSettings(width, height, hz, hiDPI);
+    if (!settings) {
       return nil;
     }
-    id<Settings> s = [NSClassFromString(@"CGVirtualDisplaySettings") new];
-    if (hiDPI) {
-      id logical = [(id<Mode>) [mode alloc] initWithWidth:width / 2 height:height / 2 refreshRate:hz];
-      if (!logical) {
-        return nil;
+    // Prefer wide descriptor bounds so in-place applySettings: can handle
+    // arbitrary resolutions and portrait/landscape orientation changes.
+    _serial = previous && previous->_serial == serialNumber ? serialNumber + 1 : serialNumber;
+    uint32_t squareBound = width > height ? width : height;
+    const uint32_t candidates[3][2] = {
+      {width > maxDynamicWidth ? width : maxDynamicWidth, height > maxDynamicHeight ? height : maxDynamicHeight},
+      {squareBound, squareBound},
+      {width, height},
+    };
+    for (int i = 0; i < 3; ++i) {
+      if (i > 0 && candidates[i][0] == candidates[i - 1][0] && candidates[i][1] == candidates[i - 1][1]) {
+        continue;
       }
-      s.hiDPI = 1;
-      s.modes = @[logical, native];
-    } else {
-      s.hiDPI = 0;
-      s.modes = @[native];
+      _owned = createVirtualOutput(width, height, candidates[i][0], candidates[i][1], hz, hiDPI, _serial, settings);
+      if (_owned) {
+        break;
+      }
     }
-    _owned = [(id<Output>) [NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:d];
-    if (!_owned || ![_owned applySettings:s] || !_owned.displayID) {
+    if (!_owned) {
       return nil;
     }
   } @catch (NSException *exception) {
@@ -103,13 +159,32 @@ static NSString *const profile = @"/System/Library/ColorSync/Profiles/sRGB Profi
   return self;
 }
 
+- (BOOL)applyWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz hiDPI:(BOOL)hiDPI {
+  if (!_owned || width == 0 || height == 0 || hz <= 0 || (hiDPI && (width < 2 || height < 2))) {
+    return NO;
+  }
+  @try {
+    id<Settings> settings = buildSettings(width, height, hz, hiDPI);
+    if (!settings) {
+      return NO;
+    }
+    return [_owned applySettings:settings];
+  } @catch (NSException *exception) {
+    return NO;
+  }
+}
+
+- (void)invalidate {
+  _owned = nil;
+}
+
 - (uint32_t)displayID {
   return _owned.displayID;
 }
 
 - (BOOL)useSRGB {
   uint32_t did = self.displayID;
-  if (!did || !CGDisplayIsOnline(did) || CGDisplayVendorNumber(did) != vendor || CGDisplayModelNumber(did) != product || CGDisplaySerialNumber(did) != serialNumber) {
+  if (!did || !CGDisplayIsOnline(did) || CGDisplayVendorNumber(did) != vendor || CGDisplayModelNumber(did) != product || CGDisplaySerialNumber(did) != _serial) {
     return NO;
   }
   if ([SDBProfile(did) isEqualToString:profile]) {

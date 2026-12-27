@@ -65,8 +65,26 @@ func recoverLocally() throws {
 @_cdecl("sdb_control")
 public func controlEntry() -> Int32 {
     guard let arg = args.first, arg.hasPrefix("--bridge-") else { return -1 }
-    guard args.count == 1 else { return 2 }
     let op = String(arg.dropFirst("--bridge-".count))
+    if op == "resize" {
+        guard args.count == 2 else {
+            fputs("Sunshine --bridge-resize <width>x<height>\n", stderr)
+            return 2
+        }
+        let parts = args[1].lowercased().split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]) else {
+            fputs("Sunshine --bridge-resize <width>x<height>\n", stderr)
+            return 2
+        }
+        do {
+            print(try paths.resize(width: width, height: height))
+            return 0
+        } catch {
+            fputs("Sunshine display bridge: \(error)\n", stderr)
+            return 1
+        }
+    }
+    guard args.count == 1 else { return 2 }
     do {
         switch op {
         case "watch":
@@ -88,14 +106,14 @@ public func controlEntry() -> Int32 {
             }
         case "inspect":
             print(try DisplayManager.diagnostics())
-        case "status", "pause", "unpause", "recover":
+        case "status", "pause", "unpause", "recover", "rotate":
             do { print(try paths.control(op)) }
-            catch where op == "recover" {
+            catch let failure as Failure where op == "recover" && failure.description == "bridge_not_running" {
                 try recoverLocally()
                 print("restored or already idle")
             }
         default:
-            fputs("Sunshine --bridge-{status,inspect,pause,unpause,recover}\n", stderr)
+            fputs("Sunshine --bridge-{status,inspect,pause,unpause,recover,rotate,resize <width>x<height>}\n", stderr)
             return 2
         }
         return 0
@@ -112,14 +130,17 @@ private var activeService: Service?
 
 /// Start the in-process display manager before any GameStream listener is opened.
 @_cdecl("sdb_start")
-public func startBridge(_ webPort: Int32, _ videoReady: Int32) -> Int32 {
+public func startBridge(_ webPort: Int32, _ videoReady: Int32,
+                        _ takeover: @escaping @convention(c) (UnsafePointer<CChar>) -> Void) -> Int32 {
     precondition(Thread.isMainThread)
     do {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let menu = MenuDelegate()
         app.delegate = menu
-        try menu.start(port: Int(webPort), videoReady: videoReady != 0)
+        try menu.start(port: Int(webPort), videoReady: videoReady != 0) { generation in
+            generation.withCString { takeover($0) }
+        }
         bridgeLock.lock()
         running = menu
         activeService = menu.activeService

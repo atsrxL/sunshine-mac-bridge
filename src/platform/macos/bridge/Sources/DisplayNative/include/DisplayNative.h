@@ -2,8 +2,8 @@
  * @file src/platform/macos/bridge/Sources/DisplayNative/include/DisplayNative.h
  * @brief Native display and private socket interfaces for the Swift host.
  */
-#import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
 /// @brief Own a virtual output until the last strong reference is released.
@@ -26,6 +26,25 @@ NS_ASSUME_NONNULL_BEGIN
 /// @param hz Refresh rate in Hz.
 /// @return The owned output, or nil when configuration failed.
 - (nullable instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz;
+/**
+ * @brief Allocate the alternate bridge identity while the previous source is still online.
+ * @param width Requested physical width.
+ * @param height Requested physical height.
+ * @param hz Requested refresh rate.
+ * @param hiDPI Whether to offer a 2x logical mode.
+ * @param previous Previously owned output, or nil for the first display.
+ * @return A new output or nil if unavailable.
+ */
+- (nullable instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz hiDPI:(BOOL)hiDPI replacing:(nullable SDBOutput *)previous;
+/// @brief Drop the old CoreGraphics object even if a Swift rollback closure retains the wrapper.
+- (void)invalidate;
+/// @brief Reconfigure the existing virtual output's mode list and scaling in place.
+/// @param width Physical width in pixels.
+/// @param height Physical height in pixels.
+/// @param hz Refresh rate in Hz.
+/// @param hiDPI YES for 2x HiDPI scaling, NO for 1x native scaling.
+/// @return YES when WindowServer accepted the updated virtual display settings.
+- (BOOL)applyWidth:(uint32_t)width height:(uint32_t)height hz:(double)hz hiDPI:(BOOL)hiDPI;
 /// @brief Select the system sRGB profile for this output.
 /// @return YES on successful assignment.
 - (BOOL)useSRGB;
@@ -38,6 +57,12 @@ NSString *SDBProfile(CGDirectDisplayID display);
 /// @param display Current display ID.
 /// @return Display UUID or an empty string.
 NSString *SDBUUID(CGDirectDisplayID display);
+
+/// @brief Find the Connect menu process owning an active local desktop proxy.
+/// @param proxies Zero-initialized storage for all current desktop proxy PIDs.
+/// @param capacity Maximum number of PIDs in the supplied buffer.
+/// @return Agent PID, zero when idle, or -1 if enumeration failed.
+pid_t SDBJumpSessionAgent(pid_t *proxies, size_t capacity);
 
 /// @brief Listen on a private UNIX socket.
 /// @param path Socket path.

@@ -13,3 +13,6 @@ xcrun clang -fobjc-arc -c "$p/sck_video.m" -DSCStream=FixtureStream -DSCContentF
 xcrun clang -Wno-deprecated-declarations -c "$p/av_video.m" -o "$t/sck-avvideo.o"
 xcrun clang -fobjc-arc -I"$p" tests/integration/macos_sck_fixture.m "$t/sck-fixture.o" "$t/sck-avvideo.o" -framework ScreenCaptureKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework Foundation -framework CoreFoundation -o "$t/check-sck"
 "$t/check-sck"
+native="$p/bridge/Sources/DisplayNative"
+xcrun clang -fobjc-arc -I"$native" -I"$native/include" tests/integration/macos_virtual_output_fixture.m -framework ColorSync -framework CoreGraphics -framework Foundation -o "$t/check-virtual"
+"$t/check-virtual"

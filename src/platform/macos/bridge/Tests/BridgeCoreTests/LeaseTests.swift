@@ -4,14 +4,26 @@ import DisplayNative
 
 private final class Fake: OutputDriver {
     var allocations = 0
+    var reconfigures = 0
     var restores = 0
     var healthy = true
     var fail = false
+    var failReconfigure = false
     var failRestore = false
+    var syncedTarget: Target?
     func prepare(_ target: Target, disconnectPhysical: Bool, deadline: Double) throws -> UInt32 {
         allocations += 1
         if fail { throw Failure("probe_failed") }
         return UInt32(allocations)
+    }
+    func reconfigure(_ target: Target, from previous: Target, deadline: Double) throws -> UInt32 {
+        reconfigures += 1
+        if failReconfigure { throw Failure("virtual_reconfigure") }
+        return UInt32(max(1, allocations))
+    }
+    func syncMode(_ id: UInt32, current target: Target) throws -> Target? {
+        if !healthy { throw Failure("display_changed") }
+        return syncedTarget
     }
     func check(_ id: UInt32, _ target: Target) -> Bool { healthy }
     func restore() throws {
@@ -216,7 +228,7 @@ final class LeaseTests: XCTestCase {
         XCTAssertThrowsError(try p.resolve(r))
         r.hdr = false
         r.height = 1904
-        for width in [nil, -1, 3041, 100000, Int.max] {
+        for width in [nil, -1, 639, 100000, Int.max] {
             r.width = width
             XCTAssertThrowsError(try p.resolve(r))
         }
@@ -248,7 +260,28 @@ final class LeaseTests: XCTestCase {
     func testOnlyHostCanManageLeases() {
         for op in Operation.allCases {
             XCTAssertTrue(op.allowed(from: getpid()))
-            XCTAssertEqual(op.allowed(from: getppid()), [.status, .recover, .pause, .unpause].contains(op))
+            XCTAssertEqual(op.allowed(from: getppid()), [.resize, .rotate, .status, .recover, .pause, .unpause].contains(op))
+        }
+    }
+
+    /// @brief Startup waits only for transient lock owners and fails when another instance stays active.
+    func testLockWaitDuringRestart() throws {
+        let dir = URL(fileURLWithPath: "/tmp/sdb-lock-" + UUID().uuidString)
+        let paths = Paths(root: dir)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let previous = try ExclusiveLock(paths)
+        XCTAssertThrowsError(try ExclusiveLock(paths, timeout: 0.03)) {
+            XCTAssertEqual($0 as? Failure, Failure("already_running"))
+        }
+        let fd = previous.fd
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) {
+            _ = flock(fd, LOCK_UN)
+        }
+        try withExtendedLifetime(previous) {
+            let replacement = try ExclusiveLock(paths, timeout: 1)
+            try withExtendedLifetime(replacement) {
+                XCTAssertThrowsError(try ExclusiveLock(paths))
+            }
         }
     }
 
@@ -295,6 +328,27 @@ final class LeaseTests: XCTestCase {
         XCTAssertThrowsError(try Paths(root: link).ensure())
         XCTAssertEqual(chmod(dir.path, 0o755), 0)
         XCTAssertThrowsError(try paths.ensure())
+    }
+
+    /// @brief A pending startup restore keeps management available and gates new capture.
+    func testStartupRestoreCanBeRetriedOverTheSocket() throws {
+        let dir = URL(fileURLWithPath: "/tmp/sdb-start-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = Paths(root: dir)
+        driver.failRestore = true
+        let server = try Service(paths: paths, driver: driver)
+        try server.start()
+        defer { try? server.stop() }
+        let status = Request(op: .status, session: "local")
+        let prepare = Request(op: .prepare, session: "test")
+        XCTAssertEqual(try paths.exchange(status).state, "restore_pending")
+        XCTAssertFalse(try paths.exchange(prepare).ok)
+        XCTAssertEqual(driver.allocations, 0)
+        XCTAssertThrowsError(try paths.control("recover"))
+        driver.failRestore = false
+        XCTAssertTrue(try paths.exchange(Request(op: .recover, session: "local")).ok)
+        XCTAssertEqual(try paths.exchange(status).state, "idle")
+        XCTAssertTrue(try paths.exchange(prepare).ok)
     }
 
     func testFailedStopStillAcceptsRecovery() throws {

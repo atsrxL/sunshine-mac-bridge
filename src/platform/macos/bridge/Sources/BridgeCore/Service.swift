@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Darwin
 import DisplayNative
@@ -42,9 +43,17 @@ public struct Paths {
     }
 
     public func control(_ op: String) throws -> String {
-        guard let operation = Operation(rawValue: op), [.recover, .pause, .unpause, .status].contains(operation)
+        guard let operation = Operation(rawValue: op),
+              [.recover, .pause, .unpause, .status, .rotate].contains(operation)
         else { throw Failure("unknown_command") }
         let request = Request(op: operation, session: "local")
+        let reply = try exchange(request)
+        guard reply.ok else { throw Failure(reply.error ?? "request_failed") }
+        return String(decoding: try JSONEncoder().encode(reply), as: UTF8.self)
+    }
+
+    public func resize(width: Int, height: Int, fps: Int? = nil, hiDPI: Bool? = nil) throws -> String {
+        let request = Request(op: .resize, session: "local", width: width, height: height, fps: fps, hiDPI: hiDPI)
         let reply = try exchange(request)
         guard reply.ok else { throw Failure(reply.error ?? "request_failed") }
         return String(decoding: try JSONEncoder().encode(reply), as: UTF8.self)
@@ -63,15 +72,28 @@ public struct Paths {
 
 public final class ExclusiveLock {
     let fd: Int32
-    public init(_ paths: Paths) throws {
+    /**
+     * @brief Acquire the bridge instance lock, optionally allowing a previous watcher to finish recovery.
+     *
+     * @param paths Private bridge state directory.
+     * @param timeout Maximum seconds to wait on contention. CLI and recovery callers fail immediately.
+     */
+    public init(_ paths: Paths, timeout: Double = 0) throws {
         try paths.ensure()
-        fd = open(paths.root.appendingPathComponent("instance.lock").path,
-                  O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Failure("lock_open") }
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            close(fd)
-            throw Failure("already_running")
+        let candidate = open(paths.root.appendingPathComponent("instance.lock").path,
+                             O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard candidate >= 0 else { throw Failure("lock_open") }
+        let deadline = now() + min(max(0, timeout), 2.5)
+        while flock(candidate, LOCK_EX | LOCK_NB) != 0 {
+            let error = errno
+            let remaining = deadline - now()
+            guard (error == EWOULDBLOCK || error == EINTR) && remaining > 0 else {
+                close(candidate)
+                throw Failure(error == EWOULDBLOCK ? "already_running" : "lock_failed")
+            }
+            Thread.sleep(forTimeInterval: min(remaining, 0.05))
         }
+        fd = candidate
     }
     deinit { close(fd) }
 }
@@ -101,22 +123,30 @@ public final class Service {
     private let slots = DispatchSemaphore(value: 8)
     public var onChange: ((String) -> Void)?
 
-    public convenience init(paths: Paths = .standard, pulse: @escaping () -> Bool = { false }) throws {
+    public convenience init(paths: Paths = .standard, pulse: @escaping () -> Bool = { false },
+                            onJumpTakeover: ((String) -> Void)? = nil) throws {
         let manager = DisplayManager(directory: paths.root)
         manager.pulse = pulse
         try self.init(paths: paths, driver: manager)
+        session.permissions = { (CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()) }
+        session.jump = .live
+        session.onJumpTakeover = onJumpTakeover
     }
 
     init(paths: Paths, driver: OutputDriver) throws {
         self.paths = paths
-        self.lock = try ExclusiveLock(paths)
+        self.lock = try ExclusiveLock(paths, timeout: 2.5)
         self.session = Session(driver)
         session.preferences = try paths.readPreferences()
         session.save = paths.writePreferences
     }
 
     public func start() throws {
-        try serial.sync { try session.end() }
+        // A failed boot restore must gate capture, but leave local recovery reachable.
+        serial.sync {
+            do { try session.end() }
+            catch { session.lastFailure = "restore_pending" }
+        }
         let fd = SDBListen(paths.socket)
         guard fd >= 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
             if fd >= 0 { close(fd) }
@@ -152,7 +182,7 @@ public final class Service {
                         try? self.session.end()
                     }
                     if request.op != .status {
-                        log.info("op=\(request.op.rawValue, privacy: .public) ok=\(response.ok) display=\(response.display ?? 0) ms=\(response.elapsedMS ?? 0) result=\(response.error ?? self.session.state, privacy: .public)")
+                        log.info("op=\(request.op.rawValue, privacy: .public) ok=\(response.ok) display=\(response.display ?? 0) ms=\(response.elapsedMS ?? 0) result=\(response.error ?? response.warning ?? self.session.state, privacy: .public)")
                         self.publish()
                     }
                 }
@@ -161,14 +191,18 @@ public final class Service {
         listener = source
         source.resume()
         let timer = DispatchSource.makeTimerSource(queue: serial)
-        timer.schedule(deadline: .now(), repeating: 1)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped else { return }
             let old = self.session.state
+            self.session.observeJump()
             do {
                 if let manager = self.session.driver as? DisplayManager, manager.requiresRescue {
-                    if manager.observeReconnect() { self.publish() }
-                    else if !manager.pulse() { try self.session.end() }
+                    let guardianAlive = manager.pulse()
+                    if !self.session.needsRestore {
+                        if manager.observeReconnect() { self.publish() }
+                        else if !guardianAlive { try self.session.end() }
+                    }
                 }
                 try self.session.reap()
             }
@@ -208,39 +242,75 @@ public final class Service {
         serial.sync { session.preferences }
     }
 
-    public func replacePreferences(_ updated: Preferences) throws -> Preferences {
-        try serial.sync {
-            guard !stopped else { throw Failure("bridge_stopped") }
-            let valid = try updated.validated()
+    /**
+     * @brief Verify a live mode before committing settings from the menu or Web API.
+     *
+     * @param updated Complete proposed settings on the serial session queue.
+     * @return The persisted settings.
+     */
+    @discardableResult
+    private func commit(_ updated: Preferences) throws -> Preferences {
+        guard !stopped else { throw Failure("bridge_stopped") }
+        let valid = try updated.validated()
+        if valid.jumpExclusive { session.observeJump() }
+        guard !session.yieldingToJump else { throw Failure("jump_took_control") }
+        let previous = session.lease?.target
+        var displaySettings = valid
+        displaySettings.jumpExclusive = session.preferences.jumpExclusive
+        displaySettings.disconnectPhysical = session.preferences.disconnectPhysical
+        let next = displaySettings == session.preferences ? nil : try session.resolveLiveTarget(for: valid)
+        defer { publish() }
+        if let next { try session.applyReconfigure(next, received: now()) }
+        do {
             try session.save(valid)
-            session.preferences = valid
-            if !valid.paused && session.lastFailure == "paused" {
-                session.lastFailure = nil
+        } catch {
+            if next != nil, let previous {
+                do { try session.applyReconfigure(previous, received: now()) }
+                catch {
+                    session.lastFailure = "mode_rollback_failed"
+                    throw Failure("mode_rollback_failed")
+                }
             }
-            publish()
-            return valid
+            throw error
+        }
+        session.preferences = valid
+        if next != nil || (!valid.paused && session.lastFailure == "paused") {
+            session.lastFailure = nil
+        }
+        return valid
+    }
+
+    /// @brief Keep an explicit opt-out when an older Web client omits the new setting.
+    public func replacePreferences(_ updated: Preferences, preserveJumpPolicy: Bool = false) throws -> Preferences {
+        try serial.sync {
+            var prefs = updated
+            if preserveJumpPolicy { prefs.jumpExclusive = session.preferences.jumpExclusive }
+            return try commit(prefs)
+        }
+    }
+
+    /// @brief Change the Jump Desktop takeover policy without overwriting other settings.
+    public func setJumpExclusive(_ enabled: Bool) throws {
+        try serial.sync {
+            var prefs = session.preferences
+            prefs.jumpExclusive = enabled
+            try commit(prefs)
         }
     }
 
     public func update(client: String, resolution: Resolution?) throws {
         try serial.sync {
-            guard !stopped else { throw Failure("bridge_stopped") }
             var prefs = session.preferences
             try prefs.update(client: client, resolution: resolution)
-            try session.save(prefs)
-            session.preferences = prefs
-            publish()
+            try commit(prefs)
         }
     }
 
     public func update(client: String, target: Target?) throws {
         try serial.sync {
-            guard !stopped else { throw Failure("bridge_stopped") }
             var prefs = session.preferences
             try prefs.update(client: client, target: target)
-            try session.save(prefs)
-            session.preferences = prefs
-            publish()
+            try commit(prefs)
         }
     }
 
@@ -293,11 +363,12 @@ public func handleDisplayConfig(
         } catch {
             return encodeConfigError("invalid_json")
         }
-        let updated = try Preferences(config: decoded)
+        var updated = try Preferences(config: decoded)
         let saved: Preferences
         if let service {
-            saved = try service.replacePreferences(updated)
+            saved = try service.replacePreferences(updated, preserveJumpPolicy: decoded.jumpExclusive == nil)
         } else {
+            if decoded.jumpExclusive == nil { updated.jumpExclusive = try paths.readPreferences().jumpExclusive }
             try paths.writePreferences(updated)
             saved = updated
         }

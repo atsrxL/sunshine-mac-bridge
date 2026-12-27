@@ -14,6 +14,7 @@
 // platform includes
 #ifdef __APPLE__
   #include "platform/macos/display_bridge.h"
+  #include "rtsp.h"
 
   #include <mach-o/dyld.h>
   #include <sys/stat.h>
@@ -488,7 +489,7 @@ int main(int argc, char *argv[]) {
 
 #if defined(SUNSHINE_MACOS_BRIDGE)
   const bool integrated = display_bridge::enabled();
-  if (integrated && sdb_start(config::sunshine.port + confighttp::PORT_HTTPS, !probe_error) != 0) {
+  if (integrated && sdb_start(config::sunshine.port + confighttp::PORT_HTTPS, !probe_error, rtsp_stream::schedule_jump_takeover) != 0) {
     BOOST_LOG(fatal) << "Cannot start the integrated display bridge. Check for an existing instance or a pending recovery."sv;
     return 1;
   }
