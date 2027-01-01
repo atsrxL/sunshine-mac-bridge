@@ -179,9 +179,29 @@ final class LeaseTests: XCTestCase {
         driver.failRestore = true
         XCTAssertEqual(call(.prepare).error, "probe_failed:rollback:no_recovery_output")
         XCTAssertEqual(session.state, "restore_pending")
+        XCTAssertEqual(call(.restore).error, "no_recovery_output")
+        XCTAssertEqual(call(.status).warning, "probe_failed:rollback:no_recovery_output")
         driver.failRestore = false
         try session.reap()
         XCTAssertEqual(session.state, "idle")
+        XCTAssertNil(session.lastFailure)
+    }
+
+    /// @brief Publish rejected handshakes to the menu even before a subsequent restore is sent.
+    func testFailedPrepareUpdatesMenu() throws {
+        let dir = URL(fileURLWithPath: "/tmp/sdb-notice-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = Paths(root: dir)
+        let server = try Service(paths: paths, driver: driver)
+        let notice = expectation(description: "menu failure")
+        server.onChange = { message in
+            if message.contains("invalid_stream_fps") { notice.fulfill() }
+        }
+        try server.start()
+        defer { try? server.stop() }
+        let bad = Request(op: .prepare, session: "bad", width: 1920, height: 1080, fps: -2)
+        XCTAssertEqual(try paths.exchange(bad).error, "invalid_stream_fps")
+        wait(for: [notice], timeout: 2)
     }
 
     func testRollbackAndRecoveryInterlock() throws {

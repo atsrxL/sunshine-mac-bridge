@@ -196,11 +196,12 @@ final class MirrorTests: XCTestCase {
         sink.mirrored = false
         sink.mirrors = 0
         sink.x = 1700
+        sink.mode = Mode(w: 2560, h: 1440, pixelsW: 2560, pixelsH: 1440, refresh: 60, number: 17)
         source.mirrored = false
         XCTAssertThrowsError(try record.plannedLayout([source, sink], adding: source.id, target: target, width: 1920))
         let layout = try record.plannedLayout([source, sink], adding: source.id, target: target,
                                               width: 1920, afterUnmirror: true)
-        XCTAssertEqual(layout.first(where: { $0.id == sink.id })?.x, -1920)
+        XCTAssertEqual(layout.first(where: { $0.id == sink.id })?.x, -2560)
         XCTAssertEqual(layout.first(where: { $0.id == sink.id })?.mode, sink.mode)
         sink.uuid = "other"
         XCTAssertThrowsError(try record.plannedLayout([source, sink], adding: source.id, target: target,

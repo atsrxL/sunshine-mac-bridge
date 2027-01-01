@@ -488,7 +488,7 @@ final class Session {
         needsRestore = true
         try driver.restore()
         needsRestore = false
-        if lastFailure == "restore_pending" { lastFailure = nil }
+        if lastFailure == "restore_pending" || lastFailure?.contains(":rollback:") == true { lastFailure = nil }
     }
 
     func reap() throws {
@@ -742,7 +742,8 @@ final class Session {
             }
         } catch {
             reply.error = (error as? Failure)?.description ?? "local_io_failed"
-            lastFailure = reply.error
+            // Repeated restore requests must not hide the original preparation failure.
+            if !needsRestore || lastFailure?.contains(":rollback:") != true { lastFailure = reply.error }
         }
         reply.state = state
         reply.elapsedMS = Int((clock() - received) * 1000)

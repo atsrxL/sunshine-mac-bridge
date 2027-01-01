@@ -154,15 +154,18 @@ struct Journal: Codable {
               var virtual = current.first(where: { $0.id == id }),
               virtual.uuid == virtualUUID, virtual.usable, virtual.mode.matches(target)
         else { throw Failure("external_layout_changed") }
+        var panelWidth = width
         if afterUnmirror {
             guard let receiver = current.first(where: { $0.uuid == physical.uuid && $0.id == physical.id }),
-                  receiver.usable, receiver.id != id, receiver.uuid != virtual.uuid else {
+                  receiver.usable, receiver.id != id, receiver.uuid != virtual.uuid,
+                  let liveWidth = Int32(exactly: receiver.mode.w), liveWidth > 0 else {
                 throw Failure("external_layout_changed")
             }
             physical = receiver
+            panelWidth = liveWidth
         }
         physical.main = false
-        physical.x = -width
+        physical.x = -panelWidth
         physical.y = 0
         virtual.main = true
         virtual.x = 0
@@ -816,7 +819,10 @@ public final class DisplayManager: OutputDriver {
 
         // Removing a mirror or reconnecting HDMI can also reset the virtual
         // mode. Only restore origins when the physical mode still matches.
-        let exact = record.canUndo(current) || record.canRestoreOrigins(current)
+        let samePanelMode = record.original.first.map { panel in
+            current.contains { $0.uuid == panel.uuid && $0.id == panel.id && $0.mode == panel.mode }
+        } ?? false
+        let exact = (samePanelMode && record.canUndo(current)) || record.canRestoreOrigins(current)
         if exact, let id = owned?.displayID {
             try transaction { config in
                 for s in record.original { try setOrigin(config, s.id, s.x, s.y) }

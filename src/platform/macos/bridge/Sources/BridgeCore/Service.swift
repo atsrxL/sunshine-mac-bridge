@@ -205,8 +205,8 @@ public final class Service {
                         log.error("op=\(request.op.rawValue, privacy: .public) requested=\(request.width ?? 0)x\(request.height ?? 0) fps=\(request.fps ?? 0) ms=\(response.elapsedMS ?? 0) failure=\(response.error ?? "unknown", privacy: .public)")
                     } else if request.op != .status {
                         log.info("op=\(request.op.rawValue, privacy: .public) ok=\(response.ok) display=\(response.display ?? 0) ms=\(response.elapsedMS ?? 0) result=\(response.error ?? response.warning ?? self.session.state, privacy: .public)")
-                        self.publish()
                     }
+                    if request.op != .status { self.publish() }
                 }
             }
         }
@@ -228,7 +228,9 @@ public final class Service {
                 }
                 try self.session.reap()
             }
-            catch { self.session.lastFailure = "restore_pending" }
+            catch {
+                if self.session.lastFailure == nil { self.session.lastFailure = "restore_pending" }
+            }
             if old != self.session.state { self.publish() }
         }
         watchdog = timer
