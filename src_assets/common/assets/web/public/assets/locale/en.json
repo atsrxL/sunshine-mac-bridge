@@ -492,7 +492,7 @@
     "macos_display_fps": "Refresh Rate",
     "macos_display_fps_120": "120 Hz (Experimental)",
     "macos_display_fps_60": "60 Hz (Default)",
-    "macos_display_fps_desc": "Target refresh rate for the virtual display. 60 Hz is the stable default; 120 Hz is experimental.",
+    "macos_display_fps_desc": "Moonlight sets the stream frame rate independently. The virtual display defaults to 60 Hz and supports an experimental 120 Hz mode.",
     "macos_display_fps_experimental_warning": "120 Hz is experimental and may behave differently depending on macOS, client, and encoder limits.",
     "macos_display_height": "Height (px)",
     "macos_display_hidpi": "Enable HiDPI (2× Scaling)",

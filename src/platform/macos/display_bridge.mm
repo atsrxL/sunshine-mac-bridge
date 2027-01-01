@@ -50,6 +50,7 @@ namespace display_bridge {
 
     /// @brief Parsed fields from one bounded JSON IPC reply.
     struct exchange_reply_t {
+      std::string error;  ///< Validated bridge error identifier, never arbitrary exception text.
       bool ok {};  ///< True when the bridge accepted and verified the request.
       uint32_t display {};  ///< Verified CoreGraphics display identifier, or 1 on restore.
       uint32_t mirror_sink {};  ///< Verified physical receiver, or zero for an independent output.
@@ -249,7 +250,7 @@ namespace display_bridge {
           }
           NSData *data = [NSData dataWithBytes:buf length:used - 1];
           id reply = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-          if (![reply isKindOfClass:NSDictionary.class] || ![reply[@"id"] isEqual:request_id] || reply[@"ok"] != (id) kCFBooleanTrue) {
+          if (![reply isKindOfClass:NSDictionary.class] || ![reply[@"id"] isEqual:request_id]) {
             return {};
           }
           auto integer_u64 = [](id value, uint64_t &out) -> bool {
@@ -270,6 +271,16 @@ namespace display_bridge {
             return {};
           }
           exchange_reply_t parsed {};
+          if (reply[@"ok"] != (id) kCFBooleanTrue) {
+            NSString *reason = reply[@"error"];
+            if (reply[@"ok"] == (id) kCFBooleanFalse && [reason isKindOfClass:NSString.class] && reason.length <= 256) {
+              NSString *code = [reason componentsSeparatedByString:@":"].firstObject;
+              if (code.length && code.length <= 64 && [code rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyz_0123456789"].invertedSet].location == NSNotFound) {
+                parsed.error = code.UTF8String;
+              }
+            }
+            return parsed;
+          }
           parsed.ok = true;
           if ([op isEqual:@"restore"]) {
             parsed.display = 1;
@@ -423,8 +434,11 @@ namespace display_bridge {
     return lock;
   }
 
-  std::unique_ptr<lease> lease::acquire(int width, int height, int fps, bool hdr, std::string_view client) {
+  std::unique_ptr<lease> lease::acquire(int width, int height, int fps, bool hdr, std::string_view client, std::string *failure) {
     @autoreleasepool {
+      if (failure) {
+        failure->clear();
+      }
       ensure_cg_callback_registered();
       auto &s = state();
       std::lock_guard lock(s.lock);
@@ -436,6 +450,9 @@ namespace display_bridge {
         if (!s.generation.empty()) {
           restore();
           if (!s.generation.empty()) {
+            if (failure) {
+              *failure = "restore_pending";
+            }
             return {};
           }
         }
@@ -456,6 +473,9 @@ namespace display_bridge {
                                                 @"rememberMode": @(static_cast<BOOL>(client.empty() || name != nil))});
       const auto display = reply.ok ? reply.display : 0;
       if (!display || (!prepare && display != s.display.load(std::memory_order_acquire))) {
+        if (failure) {
+          *failure = reply.error;
+        }
         if (prepare) {
           restore();
         }
@@ -498,7 +518,7 @@ namespace display_bridge {
     std::unique_lock lock(s.lock);
     // One NV12 buffer is shared by all encoders. The zero-copy path has no scaler.
     const auto current_display = s.display.load(std::memory_order_acquire);
-    if (hdr || (fps != 60 && fps != 120) || width <= 0 || height <= 0 || (!prepared && (width != s.video_width || height != s.video_height)) || !current_display) {
+    if (hdr || !valid_stream_fps(fps) || width <= 0 || height <= 0 || (!prepared && (width != s.video_width || height != s.video_height)) || !current_display) {
       return false;
     }
     const auto reply = exchange(@"confirm", @{@"fps": @(fps)});

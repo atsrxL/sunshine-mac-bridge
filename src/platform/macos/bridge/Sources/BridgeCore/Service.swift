@@ -52,6 +52,26 @@ public struct Paths {
         return String(decoding: try JSONEncoder().encode(reply), as: UTF8.self)
     }
 
+    /**
+     * @brief Parse pixel dimensions with an optional explicit scale for the local resize command.
+     *
+     * @param arguments Arguments after --bridge-resize.
+     * @return A validated size and optional scale, or nil for unsupported command syntax.
+     */
+    public static func resizeSelection(_ arguments: [String]) -> Resolution? {
+        guard (1...2).contains(arguments.count) else { return nil }
+        let scale: Bool?
+        switch arguments.dropFirst().first {
+        case nil: scale = nil
+        case "--hidpi": scale = true
+        case "--no-hidpi": scale = false
+        default: return nil
+        }
+        let parts = arguments[0].lowercased().split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]) else { return nil }
+        return try? Resolution(width: width, height: height, hiDPI: scale).validated()
+    }
+
     public func resize(width: Int, height: Int, fps: Int? = nil, hiDPI: Bool? = nil) throws -> String {
         let request = Request(op: .resize, session: "local", width: width, height: height, fps: fps, hiDPI: hiDPI)
         let reply = try exchange(request)
@@ -181,7 +201,9 @@ public final class Service {
                         self.session.lease?.confirmed == false {
                         try? self.session.end()
                     }
-                    if request.op != .status {
+                    if !response.ok && (request.op == .prepare || request.op == .confirm) {
+                        log.error("op=\(request.op.rawValue, privacy: .public) requested=\(request.width ?? 0)x\(request.height ?? 0) fps=\(request.fps ?? 0) ms=\(response.elapsedMS ?? 0) failure=\(response.error ?? "unknown", privacy: .public)")
+                    } else if request.op != .status {
                         log.info("op=\(request.op.rawValue, privacy: .public) ok=\(response.ok) display=\(response.display ?? 0) ms=\(response.elapsedMS ?? 0) result=\(response.error ?? response.warning ?? self.session.state, privacy: .public)")
                         self.publish()
                     }

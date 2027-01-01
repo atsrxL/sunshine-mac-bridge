@@ -67,17 +67,12 @@ public func controlEntry() -> Int32 {
     guard let arg = args.first, arg.hasPrefix("--bridge-") else { return -1 }
     let op = String(arg.dropFirst("--bridge-".count))
     if op == "resize" {
-        guard args.count == 2 else {
-            fputs("Sunshine --bridge-resize <width>x<height>\n", stderr)
-            return 2
-        }
-        let parts = args[1].lowercased().split(separator: "x", omittingEmptySubsequences: false)
-        guard parts.count == 2, let width = Int(parts[0]), let height = Int(parts[1]) else {
-            fputs("Sunshine --bridge-resize <width>x<height>\n", stderr)
+        guard let selected = Paths.resizeSelection(Array(args.dropFirst())) else {
+            fputs("Sunshine --bridge-resize <width>x<height> [--hidpi|--no-hidpi]\n", stderr)
             return 2
         }
         do {
-            print(try paths.resize(width: width, height: height))
+            print(try paths.resize(width: selected.width, height: selected.height, hiDPI: selected.hiDPI))
             return 0
         } catch {
             fputs("Sunshine display bridge: \(error)\n", stderr)

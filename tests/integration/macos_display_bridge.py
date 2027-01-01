@@ -58,12 +58,28 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
-  auto a = lease::acquire(3040, 1904, 60000, false, argv[2]);
+  if (kind == "rates") {
+    auto claim = lease::acquire(3040, 1904, 90000, false, argv[2]);
+    assert(claim);
+    for (int invalid : {-1, 0, 1, 1001, 59940}) {
+      assert(!claim->confirm(3040, 1904, invalid, false));
+    }
+    for (int fps : {24, 30, 90, 120, 144, 240}) {
+      assert(claim->confirm(3040, 1904, fps, false));
+    }
+    return 0;
+  }
+  std::string failure = "stale";
+  auto a = lease::acquire(3040, 1904, 60000, false, argv[2], &failure);
+  if (kind == "diagnostic" || kind == "redact") {
+    assert(!a && failure == (kind == "diagnostic" ? "virtual_not_active" : ""));
+    return 0;
+  }
   if (kind == "reject") {
     assert(!a && !target());
     return 0;
   }
-  assert(a && a->prepared && target() == 73);
+  assert(a && a->prepared && target() == 73 && failure.empty());
   const auto original = a->resize_token;
   assert(can_resize(original) && !can_resize(0));
   assert(!owns_generation("") && !owns_generation("retired"));
@@ -185,7 +201,7 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                         elif generations or case.startswith("deferred"):
                             assert r["session"] not in generations and r["width"] == r["height"] == r["fps"] == 0
                         else:
-                            assert (r["width"], r["height"], r["fps"]) == (3040, 1904, 60000)
+                            assert (r["width"], r["height"], r["fps"]) == (3040, 1904, 90000 if case == "rates" else 60000)
                         assert r["hdr"] is False and r["client"] == (expected_name if not generations else "")
                         assert r["rememberMode"] is bool(generations or not name or expected_name)
                         generations.append(r["session"])
@@ -202,7 +218,7 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                         assert r["session"] == generations[-1]
                     else:
                         if op == "confirm":
-                            assert r.pop("fps") == (120 if mutation == "too-fast" else 60)
+                            assert r.pop("fps") == (mutation if case == "rates" else 120 if mutation == "join-rejected" else 60)
                         assert set(r) == {"v", "id", "session", "op"}
                         assert r["session"] == generations[-1]
                     reply = {"v": 1, "id": r["id"], "ok": True}
@@ -212,7 +228,7 @@ def run(work, exe, case, responses, name="", expected_name="", perm=0o600):
                         # Sync waits behind the physical mirror transaction in the same Swift queue.
                         time.sleep(2.1)
                         reply.update(display=88, width=1904, height=3040, fps=60, hiDPI=True, generation=2)
-                    if mutation == "too-fast":
+                    if mutation == "join-rejected":
                         reply["ok"] = False
                     if isinstance(mutation, dict):
                         reply.update(mutation)
@@ -256,7 +272,12 @@ def main():
                         "-I", source, source / "display_bridge.mm", driver,
                         "-framework", "AppKit", "-o", exe], check=True)
         try:
-            steps = [("prepare", "limit"), ("confirm", None), ("prepare", None), ("confirm", "too-fast"), ("confirm", None),
+            run(work, exe, "rates", [("prepare", None)] +
+                [("confirm", fps) for fps in (24, 30, 90, 120, 144, 240)] + [("restore", None)])
+            for case, reason in [("diagnostic", "virtual_not_active:rollback:no_recovery_output"),
+                                 ("redact", "<untrusted>"), ("redact", "a" * 65)]:
+                run(work, exe, case, [("prepare", {"ok": False, "error": reason}), ("restore", None)])
+            steps = [("prepare", "limit"), ("confirm", None), ("prepare", None), ("confirm", "join-rejected"), ("confirm", None),
                      ("restore", None), ("prepare", None), ("confirm", None),
                      ("reconfigure", dict(width=1920, height=1080)), ("restore", None)]
             for case, result in [

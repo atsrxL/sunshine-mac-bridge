@@ -2479,8 +2479,27 @@ namespace video {
       }
     }
 
+#ifdef __APPLE__
+    // Every encoder has its own single-slot mailbox. Let faster captures
+    // replace that slot until this client's next frame is due.
+    const auto interval = display_bridge::enabled() ? capture_frame_interval(config) : 0ns;
+    std::chrono::steady_clock::time_point next_frame {};
+#endif
+
     while (true) {
       bool requested_idr_frame = false;
+      auto image_timeout = max_frametime;
+#ifdef __APPLE__
+      if (interval > 0ns) {
+        const auto start = std::chrono::steady_clock::now();
+        auto now = start;
+        while (now < next_frame && !idr_events->peek() && !shutdown_event->peek() && images->running() && !reinit_event.peek()) {
+          std::this_thread::sleep_until(std::min(next_frame, now + 8ms));
+          now = std::chrono::steady_clock::now();
+        }
+        image_timeout -= std::min(image_timeout, decltype(image_timeout) {now - start});
+      }
+#endif
 
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
@@ -2501,7 +2520,7 @@ namespace video {
 
       // Encode at a minimum FPS to avoid image quality issues with static content
       if (!requested_idr_frame || images->peek()) {
-        if (auto img = images->pop(max_frametime)) {
+        if (auto img = images->pop(image_timeout)) {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
@@ -2526,6 +2545,11 @@ namespace video {
         break;
       }
 
+#ifdef __APPLE__
+      if (interval > 0ns) {
+        next_frame = display_bridge::next_frame_slot(next_frame, std::chrono::steady_clock::now(), interval);
+      }
+#endif
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;

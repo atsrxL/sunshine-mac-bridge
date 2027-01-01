@@ -308,7 +308,19 @@ public struct Preferences: Codable, Equatable {
         !s.trimmingCharacters(in: .whitespaces).isEmpty && validName(s)
     }
 
-    static func normalizeRequestFPS(_ raw: Int) throws -> Int? {
+    /**
+     * @brief Validate the client's stream rate independently of the virtual panel refresh.
+     *
+     * @param raw HTTP mode accepts omitted, integral and millihertz rates. ANNOUNCE supplies whole FPS.
+     * @param announce Require an explicit integer when provided by RTSP.
+     */
+    static func validateStreamFPS(_ raw: Int, announce: Bool = false) throws {
+        if !announce && (raw == 0 || (2_000...1_000_000).contains(raw)) { return }
+        guard (2...1_000).contains(raw) else { throw Failure("invalid_stream_fps") }
+    }
+
+    /// @brief Normalize only explicit display-mode changes, never stream timing.
+    static func displayRefresh(_ raw: Int) throws -> Int? {
         switch raw {
         case 0: return nil
         case 60, 59940, 60000: return 60
@@ -340,15 +352,7 @@ public struct Preferences: Codable, Equatable {
         try Target.validateRefreshRate(fps)
         let name = r.client ?? ""
         guard Self.validName(name) else { throw Failure("invalid_client") }
-        let requestedHz: Int?
-        do {
-            requestedHz = try Self.normalizeRequestFPS(r.fps ?? 0)
-        } catch {
-            throw Failure(fps == 60 ? "only_60hz_supported" : "unsupported_refresh_rate")
-        }
-        if let requestedHz, requestedHz > fps {
-            throw Failure(fps == 60 ? "only_60hz_supported" : "unsupported_refresh_rate")
-        }
+        try Self.validateStreamFPS(r.fps ?? 0)
         let rw = r.width ?? 0, rh = r.height ?? 0
         guard (rw == 0 && rh == 0) || (rw > 0 && rh > 0) else {
             throw Failure("unsupported_dimensions")
@@ -592,10 +596,6 @@ final class Session {
                 let target = try preferences.resolve(r)
                 guard !retired.contains(r.session) else { throw Failure("stale_session") }
                 if let active = lease {
-                    if let requestedHz = try Preferences.normalizeRequestFPS(r.fps ?? 0),
-                       requestedHz > active.target.hz {
-                        throw Failure(active.target.hz == 60 ? "only_60hz_supported" : "unsupported_refresh_rate")
-                    }
                     // A joining client uses the first stream's display, even with its own override.
                     guard active.matches(r, owner), active.confirmed || active.target == target else { throw Failure("busy") }
                     guard driver.check(active.display, active.target) else { throw Failure("display_changed") }
@@ -623,25 +623,24 @@ final class Session {
                                       client: r.client ?? "", rememberMode: r.rememberMode ?? true,
                                       requestedSize: (r.width ?? 0) > 0 ? .clientPixels(width: r.width ?? 0, height: r.height ?? 0) : nil)
                         modeGeneration += 1
-                    } catch {
-                        try end()
-                        throw error
+                    } catch let preparation {
+                        do { try end() }
+                        catch let rollback {
+                            let primary = (preparation as? Failure)?.description ?? "local_io_failed"
+                            let secondary = (rollback as? Failure)?.description ?? "local_io_failed"
+                            throw Failure("\(primary):rollback:\(secondary)")
+                        }
+                        throw preparation
                     }
                 }
                 populate(&reply)
             case .confirm:
                 guard let current = lease, current.matches(r, owner) else { throw Failure("stale_session") }
                 if let rawFPS = r.fps {
-                    let requestedHz: Int?
-                    do {
-                        requestedHz = try Preferences.normalizeRequestFPS(rawFPS)
-                    } catch {
+                    do { try Preferences.validateStreamFPS(rawFPS, announce: true) }
+                    catch {
                         if !current.confirmed { try end() }
-                        throw Failure(current.target.hz == 60 ? "only_60hz_supported" : "unsupported_refresh_rate")
-                    }
-                    if let requestedHz, requestedHz > current.target.hz {
-                        if !current.confirmed { try end() }
-                        throw Failure(current.target.hz == 60 ? "only_60hz_supported" : "unsupported_refresh_rate")
+                        throw error
                     }
                 }
                 guard driver.check(current.display, current.target) else {
@@ -655,12 +654,7 @@ final class Session {
                 guard let current = lease, current.confirmed, current.matches(r, owner) else {
                     throw Failure("stale_session")
                 }
-                let requestedHz: Int
-                if let rawFPS = r.fps {
-                    requestedHz = try Preferences.normalizeRequestFPS(rawFPS) ?? current.target.hz
-                } else {
-                    requestedHz = current.target.hz
-                }
+                if let rawFPS = r.fps { try Preferences.validateStreamFPS(rawFPS) }
                 var requested: Resolution?
                 var nextTarget = current.target
                 if r.width != nil || r.height != nil {
@@ -671,7 +665,6 @@ final class Session {
                     nextTarget.width = effective.width
                     nextTarget.height = effective.height
                 }
-                nextTarget.hz = requestedHz
                 nextTarget.hiDPI = r.hiDPI ?? current.target.hiDPI
                 try applyReconfigure(nextTarget, received: received)
                 if let requested { lease?.requestedSize = requested }
@@ -681,7 +674,7 @@ final class Session {
                 guard let width = r.width, let height = r.height else { throw Failure("unsupported_dimensions") }
                 let requestedHz: Int
                 if let rawFPS = r.fps {
-                    requestedHz = try Preferences.normalizeRequestFPS(rawFPS) ?? current.target.hz
+                    requestedHz = try Preferences.displayRefresh(rawFPS) ?? current.target.hz
                 } else {
                     requestedHz = current.target.hz
                 }

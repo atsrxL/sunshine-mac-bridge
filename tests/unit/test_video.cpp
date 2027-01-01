@@ -4,6 +4,9 @@
  */
 // test includes
 #include "../tests_common.h"
+#ifdef __APPLE__
+  #include "src/platform/macos/display_bridge.h"
+#endif
 
 // standard includes
 #include <algorithm>
@@ -409,3 +412,36 @@ TEST(SoftwareEncoderConversion, Bgr0AndNv12) {
   fallback_nv12_img.row_pitch = w;
   EXPECT_EQ(device.convert(fallback_nv12_img), 0);
 }
+
+#ifdef __APPLE__
+/**
+ * @brief Check integer ANNOUNCE cadence, malformed values, and fractional client hints.
+ */
+TEST(BridgeRateTest, ParseNegotiatedRate) {
+  for (auto raw : {"", "0", "30.0", "-90", "120fps", "2147483648", "90 "}) {
+    EXPECT_EQ(display_bridge::parse_rate(raw), 0);
+  }
+  EXPECT_EQ(display_bridge::parse_rate("5994"), 5994);
+  for (int fps : {2, 24, 30, 60, 90, 120, 144, 165, 240, 1000}) {
+    EXPECT_TRUE(display_bridge::valid_stream_fps(display_bridge::parse_rate(std::to_string(fps))));
+  }
+  for (int fps : {-1, 0, 1, 1001, 59940}) {
+    EXPECT_FALSE(display_bridge::valid_stream_fps(fps));
+  }
+}
+
+/**
+ * @brief Each client keeps its own phase, ignores small jitter and skips missed frames after a stall.
+ */
+TEST(BridgeRateTest, IndependentFrameDeadlines) {
+  using namespace std::chrono_literals;
+  const auto start = std::chrono::steady_clock::time_point {} + 5s;
+  const auto slow = display_bridge::next_frame_slot({}, start, 33ms);
+  const auto fast = display_bridge::next_frame_slot({}, start, 11ms);
+  EXPECT_EQ(slow, start + 33ms);
+  EXPECT_EQ(fast, start + 11ms);
+  EXPECT_EQ(display_bridge::next_frame_slot(slow, slow + 1ms, 33ms), start + 66ms);
+  EXPECT_EQ(display_bridge::next_frame_slot(fast, fast + 500ms, 11ms), fast + 511ms);
+  EXPECT_EQ(display_bridge::next_frame_slot(slow, start + 18ms, 33ms), start + 51ms);
+}
+#endif

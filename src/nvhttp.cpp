@@ -1402,9 +1402,15 @@ namespace nvhttp {
       return reject(503, "Another RTSP handshake is pending");
     }
     const auto started = std::chrono::steady_clock::now();
-    session.bridge = display_bridge::lease::acquire(session.width, session.height, session.fps, session.enable_hdr, session.client_name);
+    std::string reason;
+    session.bridge = display_bridge::lease::acquire(session.width, session.height, session.fps, session.enable_hdr, session.client_name, &reason);
     if (!session.bridge) {
-      return reject(503, "Display bridge preparation failed");
+      std::string message = "Display bridge preparation failed";
+      if (!reason.empty()) {
+        message += " (" + reason + ")";
+      }
+      BOOST_LOG(warning) << message << ", requested mode "sv << session.width << 'x' << session.height << 'x' << session.fps;
+      return reject(503, message.c_str());
     }
     BOOST_LOG(info) << "Display bridge ready for session " << session.id << ", display " << display_bridge::target()
                     << ", elapsed ms " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();

@@ -510,6 +510,17 @@ final class DynamicResolutionTests: XCTestCase {
         XCTAssertEqual(status.width, 1920)
     }
 
+    /// @brief A single CLI request changes both size and scale without pinning future requests.
+    func testLocalResizeScaleSelection() {
+        XCTAssertEqual(Paths.resizeSelection(["3840x2160", "--hidpi"]), Resolution(width: 3840, height: 2160, hiDPI: true))
+        XCTAssertEqual(Paths.resizeSelection(["1920X1080", "--no-hidpi"]), Resolution(width: 1920, height: 1080, hiDPI: false))
+        XCTAssertEqual(Paths.resizeSelection(["2560x1440"]), Resolution(width: 2560, height: 1440))
+        for invalid in [[], ["0x0"], ["1921x1080"], ["2x"], ["1920x1080", "--wrong"],
+                        ["1920x1080", "--hidpi", "--no-hidpi"]] {
+            XCTAssertNil(Paths.resizeSelection(invalid))
+        }
+    }
+
     func testServiceLivePreferenceSyncAndSocketRotateResize() throws {
         let dir = URL(fileURLWithPath: "/tmp/sdb-dyn-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

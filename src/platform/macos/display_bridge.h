@@ -4,10 +4,13 @@
  */
 #pragma once
 
+#include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -28,6 +31,45 @@ extern "C" {
 #endif
 
 namespace display_bridge {
+  /**
+   * @brief Validate whole stream FPS before timing calculations. This is independent of the virtual panel.
+   * @param fps Integer RTSP maxFPS.
+   * @return True for nonzero encoder budgets and frame intervals of at least one millisecond.
+   */
+  inline bool valid_stream_fps(int fps) {
+    return fps >= 2 && fps <= 1000;
+  }
+
+  /**
+   * @brief Parse a complete RTSP decimal field without accepting prefixes or integer overflow.
+   * @param raw RTSP field value.
+   * @return Positive integer or zero for invalid input.
+   */
+  inline int parse_rate(std::string_view raw) {
+    if (raw.empty()) {
+      return 0;
+    }
+    int value {};
+    const auto end = raw.data() + raw.size();
+    const auto result = std::from_chars(raw.data(), end, value);
+    return result.ec == std::errc {} && result.ptr == end && value > 0 ? value : 0;
+  }
+
+  /**
+   * @brief Schedule one encoder independently of the shared ScreenCaptureKit display.
+   * @param previous Previous scheduled time, or the epoch for the first frame.
+   * @param now Actual time of the frame being submitted.
+   * @param interval Requested frame interval including fractional refresh timing.
+   * @return Next slot, compensating for minor wakeup jitter without bursting after idle periods.
+   */
+  inline std::chrono::steady_clock::time_point next_frame_slot(
+    std::chrono::steady_clock::time_point previous,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::nanoseconds interval
+  ) {
+    return (now < previous || now - previous > interval / 2 ? now : previous) + interval;
+  }
+
   /// @brief Process WindowServer notifications in trayless macOS builds.
   /// @param shutdown Return true to finish processing AppKit events.
   void run_event_loop(const std::function<bool()> &shutdown);
@@ -59,8 +101,9 @@ namespace display_bridge {
     /// @param fps Client frame rate or millihertz value.
     /// @param hdr Whether HDR was requested.
     /// @param client Verified pairing name used for display overrides.
+    /// @param failure Optional bounded diagnostic code for the authenticated launch response.
     /// @return A claim on the display, or null if preparation failed.
-    static std::unique_ptr<lease> acquire(int width, int height, int fps, bool hdr, std::string_view client);
+    static std::unique_ptr<lease> acquire(int width, int height, int fps, bool hdr, std::string_view client, std::string *failure = nullptr);
 
   private:
     explicit lease(uint64_t token):

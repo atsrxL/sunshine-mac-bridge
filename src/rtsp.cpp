@@ -1243,7 +1243,7 @@ namespace rtsp_stream {
         auto name = line.substr(2, pos - 2);
         auto val = line.substr(pos + 1);
 
-        if (val[val.size() - 1] == ' ') {
+        if (!val.empty() && val.back() == ' ') {
           val = val.substr(0, val.size() - 1);
         }
         args.emplace(name, val);
@@ -1311,8 +1311,20 @@ namespace rtsp_stream {
 
       config.monitor.height = (int) util::from_view(args.at("x-nv-video[0].clientViewportHt"sv));
       config.monitor.width = (int) util::from_view(args.at("x-nv-video[0].clientViewportWd"sv));
-      config.monitor.framerate = (int) util::from_view(args.at("x-nv-video[0].maxFPS"sv));
-      config.monitor.framerateX100 = (int) util::from_view(args.at("x-nv-video[0].clientRefreshRateX100"sv));
+#ifdef __APPLE__
+      if (display_bridge::enabled()) {
+        config.monitor.framerate = display_bridge::parse_rate(args.at("x-nv-video[0].maxFPS"sv));
+        if (!display_bridge::valid_stream_fps(config.monitor.framerate)) {
+          respond(sock, session, &option, 400, "Invalid stream FPS", req->sequenceNumber, {});
+          return;
+        }
+        config.monitor.framerateX100 = display_bridge::parse_rate(args.at("x-nv-video[0].clientRefreshRateX100"sv));
+      } else
+#endif
+      {
+        config.monitor.framerate = (int) util::from_view(args.at("x-nv-video[0].maxFPS"sv));
+        config.monitor.framerateX100 = (int) util::from_view(args.at("x-nv-video[0].clientRefreshRateX100"sv));
+      }
       // Validate framerateX100 against framerate. Some clients (e.g. Moonlight Android) send the
       // client display's refresh rate as clientRefreshRateX100, which may differ from the requested
       // streaming framerate. Discard framerateX100 if the derived fps is not within 1% of framerate.

@@ -145,4 +145,65 @@ final class MirrorTests: XCTestCase {
         record.mirrorRequested = nil
         XCTAssertFalse(record.canRestoreOrigins([source, physical]))
     }
+
+    /// @brief Replay WindowServer restoring PiKVM immediately on attachment, before the first UUID save.
+    func testAutomaticMirrorRequiresLiveOutputAndOriginalReceiver() throws {
+        let (expected, source, sink) = pair()
+        var pending = Journal(original: expected.original, attachingID: source.id)
+        let live = [source, sink]
+        let adopted = try XCTUnwrap(pending.automaticMirror(in: live, ownedID: source.id))
+        XCTAssertTrue(adopted.ownsMirror(live))
+        XCTAssertTrue(adopted.hasMirrorReceiver(live))
+        XCTAssertFalse(adopted.panelRecovered(in: live))
+        XCTAssertEqual(adopted.virtualUUID, source.uuid)
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let recovered = try decoder.decode(Journal.self, from: encoder.encode(adopted))
+        XCTAssertTrue(recovered.hasMirrorReceiver(live))
+        let unowned = try decoder.decode(Journal.self, from: encoder.encode(pending))
+        XCTAssertNil(unowned.automaticMirror(in: live, ownedID: source.id))
+        XCTAssertNil(pending.automaticMirror(in: live, ownedID: source.id + 1))
+        XCTAssertNil(pending.automaticMirror(in: live + [sink], ownedID: source.id))
+        XCTAssertNil(pending.automaticMirror(in: [source], ownedID: source.id))
+        var altered = sink
+        altered.uuid = "different"
+        XCTAssertNil(pending.automaticMirror(in: [source, altered], ownedID: source.id))
+        altered = sink
+        altered.id = 9
+        XCTAssertNil(pending.automaticMirror(in: [source, altered], ownedID: source.id))
+        altered = sink
+        altered.mirrors = 198
+        XCTAssertNil(pending.automaticMirror(in: [source, altered], ownedID: source.id))
+        altered = source
+        altered.mirrors = sink.id
+        XCTAssertNil(pending.automaticMirror(in: [altered, sink], ownedID: source.id))
+        altered = source
+        altered.uuid = sink.uuid
+        XCTAssertNil(pending.automaticMirror(in: [altered, sink], ownedID: source.id))
+        pending.virtualUUID = "other"
+        XCTAssertNil(pending.automaticMirror(in: live, ownedID: source.id))
+        pending.virtualUUID = source.uuid
+        XCTAssertNotNil(pending.automaticMirror(in: live, ownedID: source.id))
+        pending.disconnectSession = "login"
+        XCTAssertNil(pending.automaticMirror(in: live, ownedID: source.id))
+    }
+
+    /// @brief After a verified detach only the saved physical identity can be moved back to the left.
+    func testAutomaticMirrorToExtendedLayout() throws {
+        var (record, source, sink) = pair()
+        record.mirrorRequested = nil
+        sink.active = true
+        sink.mirrored = false
+        sink.mirrors = 0
+        sink.x = 1700
+        source.mirrored = false
+        XCTAssertThrowsError(try record.plannedLayout([source, sink], adding: source.id, target: target, width: 1920))
+        let layout = try record.plannedLayout([source, sink], adding: source.id, target: target,
+                                              width: 1920, afterUnmirror: true)
+        XCTAssertEqual(layout.first(where: { $0.id == sink.id })?.x, -1920)
+        XCTAssertEqual(layout.first(where: { $0.id == sink.id })?.mode, sink.mode)
+        sink.uuid = "other"
+        XCTAssertThrowsError(try record.plannedLayout([source, sink], adding: source.id, target: target,
+                                                       width: 1920, afterUnmirror: true))
+    }
 }

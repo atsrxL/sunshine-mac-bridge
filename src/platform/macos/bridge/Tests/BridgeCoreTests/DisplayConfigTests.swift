@@ -114,67 +114,46 @@ final class DisplayConfigTests: XCTestCase {
         XCTAssertEqual(planned.map { $0.main }, [false, true])
     }
 
-    func testRefreshRate60And120PolicyOnPrepareAndConfirm() throws {
-        let driver = ConfigFakeDriver()
-        let session = Session(driver)
-        session.clock = { 10 }
-        session.alive = { _ in true }
-
-        // Default 60 Hz rejects 120 Hz on prepare and confirm.
-        var req = Request(op: .prepare, session: "gen-60", width: 2560, height: 1440, fps: 120)
-        XCTAssertEqual(session.handle(req, owner: 10, received: 10).error, "only_60hz_supported")
-
-        req.fps = 60
-        XCTAssertEqual(session.handle(req, owner: 10, received: 10).display, 1)
-        XCTAssertEqual(driver.lastTarget, Target(width: 2560, height: 1440, hz: 60, hiDPI: true))
-
-        // Unconfirmed first client asking for 120 FPS tears down the lease.
-        XCTAssertEqual(
-            session.handle(Request(op: .confirm, session: "gen-60", fps: 120), owner: 10, received: 10).error,
-            "only_60hz_supported"
-        )
-        XCTAssertEqual(session.state, "idle")
-        XCTAssertEqual(driver.restores, 1)
-
-        // Confirmed 60 Hz stream rejects a 120 FPS joining client without teardown.
-        req.session = "gen-60b"
-        XCTAssertEqual(session.handle(req, owner: 10, received: 10).display, 2)
-        XCTAssertEqual(session.handle(Request(op: .confirm, session: "gen-60b", fps: 60), owner: 10, received: 10).display, 2)
-        // Even if preferences switch to 120 Hz mid-stream, the active 60 Hz display rejects 120 FPS joiners.
-        session.preferences.fps = 120
-        XCTAssertEqual(
-            session.handle(Request(op: .prepare, session: "gen-60b", width: 2560, height: 1440, fps: 120), owner: 10, received: 10).error,
-            "only_60hz_supported"
-        )
-        XCTAssertEqual(
-            session.handle(Request(op: .confirm, session: "gen-60b", fps: 120), owner: 10, received: 10).error,
-            "only_60hz_supported"
-        )
-        XCTAssertEqual(session.state, "streaming")
-        XCTAssertEqual(driver.restores, 1)
-        XCTAssertTrue(session.handle(Request(op: .restore, session: "gen-60b"), owner: 10, received: 10).ok)
-
-        // New stream with 120 Hz preference accepts 0, 60, 59940, 60000, 120, 119880, 120000 and rejects others.
-        var prefs120 = Preferences(fps: 120, hiDPI: false)
-        for validFPS in [0, 60, 59940, 60000, 120, 119880, 120000] {
-            let resolved = try prefs120.resolve(Request(op: .prepare, session: "s", width: 1920, height: 1080, fps: validFPS))
-            XCTAssertEqual(resolved, Target(width: 1920, height: 1080, hz: 120, hiDPI: false))
+    /// @brief Stream FPS can exceed, divide or differ from the physical display cadence.
+    func testStreamFPSIndependentOfVirtualRefresh() throws {
+        for hz in [60, 120] {
+            let driver = ConfigFakeDriver()
+            let session = Session(driver)
+            session.clock = { 10 }
+            session.alive = { _ in true }
+            session.preferences = Preferences(fps: hz, hiDPI: false)
+            for fps in [0, 2, 24, 30, 50, 60, 90, 120, 144, 165, 240, 1000, 2000, 23976, 29970,
+                        59940, 60000, 90000, 119880, 120000, 144000, 1_000_000] {
+                let r = Request(op: .prepare, session: "gen", width: 2560, height: 1440, fps: fps)
+                XCTAssertEqual(session.handle(r, owner: 10, received: 10).display, 1)
+                XCTAssertEqual(session.lease?.target, Target(width: 2560, height: 1440, hz: hz, hiDPI: false))
+                let confirm = Request(op: .confirm, session: "gen", fps: fps == 0 ? 30 : fps > 1000 ? fps / 1000 : fps)
+                XCTAssertTrue(session.handle(confirm, owner: 10, received: 10).ok)
+            }
+            let live = Request(op: .reconfigure, session: "gen", width: 1920, height: 1080, fps: 90)
+            XCTAssertEqual(session.handle(live, owner: 10, received: 10).fps, hz)
+            for invalid in [-1, 1, 1001, 1999, 1_000_001, Int.max] {
+                for op in [BridgeCore.Operation.prepare, .confirm] {
+                    let bad = Request(op: op, session: "gen", fps: invalid)
+                    XCTAssertEqual(session.handle(bad, owner: 10, received: 10).error, "invalid_stream_fps")
+                }
+            }
+            for invalid in [0, 60000] {
+                let bad = Request(op: .confirm, session: "gen", fps: invalid)
+                XCTAssertEqual(session.handle(bad, owner: 10, received: 10).error, "invalid_stream_fps")
+            }
+            XCTAssertEqual(session.state, "streaming")
+            XCTAssertEqual(driver.restores, 0)
+            let resize = Request(op: .resize, session: "local", width: 1920, height: 1080, fps: 90)
+            XCTAssertEqual(session.handle(resize, owner: 10, received: 10).error, "unsupported_refresh_rate")
+            XCTAssertTrue(session.handle(Request(op: .restore, session: "gen"), owner: 10, received: 10).ok)
+            XCTAssertTrue(session.handle(Request(op: .prepare, session: "next"), owner: 10, received: 10).ok)
+            let bad = Request(op: .confirm, session: "next", fps: 0)
+            XCTAssertEqual(session.handle(bad, owner: 10, received: 10).error, "invalid_stream_fps")
+            XCTAssertEqual(session.state, "idle")
+            XCTAssertEqual(driver.restores, 2)
         }
-        for invalidFPS in [-1, 1, 30, 90, 144, Int.max] {
-            XCTAssertThrowsError(try prefs120.resolve(Request(op: .prepare, session: "s", width: 1920, height: 1080, fps: invalidFPS)))
-        }
-
-        session.preferences = prefs120
-        let prep120 = Request(op: .prepare, session: "gen-120", width: 2560, height: 1440, fps: 120000)
-        XCTAssertEqual(session.handle(prep120, owner: 10, received: 10).display, 3)
-        XCTAssertEqual(driver.lastTarget, Target(width: 2560, height: 1440, hz: 120, hiDPI: false))
-        XCTAssertEqual(session.handle(Request(op: .confirm, session: "gen-120", fps: 120), owner: 10, received: 10).display, 3)
-        XCTAssertEqual(session.handle(Request(op: .confirm, session: "gen-120", fps: 60), owner: 10, received: 10).display, 3)
-        XCTAssertTrue(session.handle(Request(op: .restore, session: "gen-120"), owner: 10, received: 10).ok)
-
-        // Invalid mutated preference fps fails closed.
-        prefs120.fps = 90
-        XCTAssertThrowsError(try prefs120.resolve(Request(op: .prepare, session: "s")))
+        XCTAssertThrowsError(try Preferences(fps: 90).resolve(Request(op: .prepare, session: "bad")))
     }
 
     func testGlobalAndPerClientResolutionPrecedence() throws {

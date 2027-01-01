@@ -234,6 +234,31 @@ extension Screen {
 }
 
 extension Journal {
+    /**
+     * @brief Recognize a mirror restored by WindowServer before the first independent mode readback.
+     *
+     * @param layout Live displays after the new output was attached.
+     * @param ownedID Display ID read directly from the retained virtual output in this process.
+     * @return A recoverable directed pair, or nil if any display or identity is unverified.
+     */
+    func automaticMirror(in layout: [Screen], ownedID: UInt32) -> Journal? {
+        guard mirrorRequested != true, disconnectSession == nil,
+              original.count == 1, let panel = original.first, panel.main, panel.usable,
+              !panel.uuid.isEmpty, panel.id != 0, ownedID != 0, panel.id != ownedID,
+              attachingID == ownedID, layout.count == 2,
+              let source = layout.first(where: { $0.id == ownedID }),
+              !source.uuid.isEmpty, source.uuid != panel.uuid,
+              virtualUUID == nil || virtualUUID == source.uuid,
+              source.online, source.active, source.mirrored, source.mirrors == 0
+        else { return nil }
+        var candidate = self
+        candidate.virtualUUID = source.uuid
+        candidate.ownedLayout = layout
+        candidate.mirrorRequested = true
+        guard candidate.hasMirrorReceiver(layout) else { return nil }
+        return candidate
+    }
+
     /// Validate the direction and both identities of our mirror group. A macOS
     /// mirror receiver is online but may be inactive and track the source mode.
     func ownsMirror(_ layout: [Screen]) -> Bool {

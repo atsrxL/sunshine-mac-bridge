@@ -173,6 +173,17 @@ final class LeaseTests: XCTestCase {
         XCTAssertEqual(driver.restores, 3)
     }
 
+    /// @brief Preserve the initial cause when its rollback also fails, then retry recovery.
+    func testPrepareReportsOriginalAndRecoveryFailures() throws {
+        driver.fail = true
+        driver.failRestore = true
+        XCTAssertEqual(call(.prepare).error, "probe_failed:rollback:no_recovery_output")
+        XCTAssertEqual(session.state, "restore_pending")
+        driver.failRestore = false
+        try session.reap()
+        XCTAssertEqual(session.state, "idle")
+    }
+
     func testRollbackAndRecoveryInterlock() throws {
         driver.fail = true
         XCTAssertFalse(call(.prepare).ok)
@@ -215,11 +226,11 @@ final class LeaseTests: XCTestCase {
         var p = Preferences()
         var r = Request(op: .prepare, session: "a")
         XCTAssertEqual(try p.resolve(r), Target())
-        for fps in [0, 60, 60000, 59940] {
+        for fps in [0, 30, 60, 90, 120, 144, 60000, 59940] {
             r.fps = fps
             XCTAssertEqual(try p.resolve(r).hz, 60)
         }
-        for fps in [120, -1, 1, Int.max] {
+        for fps in [1001, -1, 1, Int.max] {
             r.fps = fps
             XCTAssertThrowsError(try p.resolve(r))
         }
@@ -246,7 +257,7 @@ final class LeaseTests: XCTestCase {
         XCTAssertEqual(call(.prepare).display, 1)
         XCTAssertEqual(call(.confirm).display, 1)
         var join = Request(op: .prepare, session: "generation-1", width: 1920, height: 1080, fps: 120)
-        XCTAssertEqual(session.handle(join, owner: 10, received: time).error, "only_60hz_supported")
+        XCTAssertEqual(session.handle(join, owner: 10, received: time).display, 1)
         join.fps = 60
         join.hdr = true
         XCTAssertEqual(session.handle(join, owner: 10, received: time).error, "only_sdr_supported")

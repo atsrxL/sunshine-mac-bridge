@@ -137,14 +137,30 @@ struct Journal: Codable {
         return screen.id == attachingID
     }
 
-    /// WindowServer can restore the previous streaming arrangement during hot-plug.
-    /// Derive it from the pre-attach snapshot, never from an untrusted new topology.
-    func plannedLayout(_ current: [Screen], adding id: UInt32, target: Target, width: Int32) throws -> [Screen] {
+    /**
+     * @brief Derive the extended layout from the pre-attach snapshot or a verified mirror detach.
+     *
+     * @param current Online displays after attachment.
+     * @param id Owned virtual output.
+     * @param target Requested pixel size, scaling and refresh.
+     * @param width Original panel width in points.
+     * @param afterUnmirror Allow origin and mode drift only for the original receiver just detached.
+     * @return The validated pair with the virtual display at the origin.
+     */
+    func plannedLayout(_ current: [Screen], adding id: UInt32, target: Target, width: Int32,
+                       afterUnmirror: Bool = false) throws -> [Screen] {
         guard original.count == 1, var physical = original.first, physical.id != id,
               width > 0, current.count == 2,
               var virtual = current.first(where: { $0.id == id }),
               virtual.uuid == virtualUUID, virtual.usable, virtual.mode.matches(target)
         else { throw Failure("external_layout_changed") }
+        if afterUnmirror {
+            guard let receiver = current.first(where: { $0.uuid == physical.uuid && $0.id == physical.id }),
+                  receiver.usable, receiver.id != id, receiver.uuid != virtual.uuid else {
+                throw Failure("external_layout_changed")
+            }
+            physical = receiver
+        }
         physical.main = false
         physical.x = -width
         physical.y = 0
@@ -152,7 +168,7 @@ struct Journal: Codable {
         virtual.x = 0
         virtual.y = 0
         let planned = [physical, virtual].sorted { $0.uuid < $1.uuid }
-        guard current == planned || current.filter({ $0.id != id }) == original else {
+        guard afterUnmirror || current == planned || current.filter({ $0.id != id }) == original else {
             throw Failure("external_layout_changed")
         }
         return planned
@@ -396,17 +412,46 @@ public final class DisplayManager: OutputDriver {
         owned = output
         let id = output.displayID
         guard !before.contains(where: { $0.id == id }) else { throw Failure("id_collision") }
-        journal?.attachingID = id
+        record.attachingID = id
+        journal = record
+        let mirrorPiKVM = !disconnectPhysical && before[0].isPiKVM
         try waitFor("virtual_not_active", until: deadline) {
-            guard CGDisplayIsOnline(id) != 0, CGDisplayIsActive(id) != 0, CGDisplayIsInMirrorSet(id) == 0,
-                  let current = try Screen.read().first(where: { $0.id == id && $0.usable }) else { return false }
+            let layout = try Screen.read()
+            if let pair = record.automaticMirror(in: layout, ownedID: output.displayID), pair.ownsMirror(layout) {
+                record = pair
+                return true
+            }
+            guard let current = layout.first(where: { $0.id == id && $0.usable }) else { return false }
             record.virtualUUID = current.uuid
             return true
         }
+        // Persist the receiver before mode selection, including if the system
+        // finished restoring a cached mirror just after our first readback.
+        if record.mirrorRequested != true,
+           let pair = record.automaticMirror(in: try Screen.read(), ownedID: output.displayID) {
+            record = pair
+        }
         try save(record)
+        let wasMirrored = record.mirrorRequested == true
+        if wasMirrored {
+            if mirrorPiKVM, let layout = record.ownedLayout, record.ownsMirror(layout),
+               layout.first(where: record.owns)?.mode.matches(target) == true {
+                try ensureVirtualModeAndSRGB(output: output, target: target, deadline: deadline)
+                try waitFor("cached_mirror_readback", until: deadline) { self.check(id, target) }
+                lastEvent = "PiKVM 已镜像虚拟主屏"
+                return id
+            }
+            // A different target mode or soft disconnect requires independent
+            // outputs. Never modify an unrelated source, sink or mirror group.
+            try detachMirror(record, deadline: deadline)
+            record.mirrorRequested = nil
+            record.ownedLayout = nil
+            try save(record)
+        }
         try ensureVirtualModeAndSRGB(output: output, target: target, deadline: deadline)
         let current = try Screen.read()
-        let expected = try record.plannedLayout(current, adding: id, target: target, width: width)
+        let expected = try record.plannedLayout(current, adding: id, target: target, width: width,
+                                                afterUnmirror: wasMirrored)
         record.ownedLayout = expected
         try save(record)
         if current != expected {
@@ -419,7 +464,7 @@ public final class DisplayManager: OutputDriver {
         lastEvent = "物理屏已保留"
         if disconnectPhysical {
             try disconnect(&record, output: output, target: target, until: deadline)
-        } else if before[0].isPiKVM {
+        } else if mirrorPiKVM {
             try mirror(&record, output: output, target: target, until: deadline)
         }
         try waitFor("stream_layout_readback", until: deadline) { self.check(id, target) }
@@ -745,7 +790,14 @@ public final class DisplayManager: OutputDriver {
         if journal == nil && FileManager.default.fileExists(atPath: file.path) {
             journal = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
         }
-        guard let record = journal else { return }
+        guard var record = journal else { return }
+        // A deadline or failed journal write can interrupt initial attachment
+        // before mirrorRequested is on disk. Only the live owner may infer it.
+        if let output = owned, record.mirrorRequested != true,
+           let pair = record.automaticMirror(in: try io.readScreens(), ownedID: output.displayID) {
+            record = pair
+            journal = pair
+        }
         do {
             try reconnect(record, using: io)
             if record.mirrorRequested == true { try detachMirror(record, using: io) }
