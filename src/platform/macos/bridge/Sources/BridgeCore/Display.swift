@@ -62,8 +62,9 @@ struct Screen: Codable, Equatable {
      */
     static func read(until deadline: Double) throws -> [Screen] {
         if Thread.isMainThread { return try snapshot() }
-        return try readDuringTransition(snapshot: snapshot, remaining: { deadline - now() },
-                                        pause: Thread.sleep(forTimeInterval:))
+        return try readDuringTransition(snapshot: { try snapshot() }, remaining: { deadline - now() },
+                                        pause: Thread.sleep(forTimeInterval:),
+                                        probe: { independentSnapshot(until: deadline) })
     }
 
     /**
@@ -71,14 +72,21 @@ struct Screen: Codable, Equatable {
      * @param snapshot Read all displays and modes again on each attempt.
      * @param remaining Seconds left before the deadline.
      * @param pause Sleep on the worker while WindowServer finishes its transition.
+     * @param probe Optional one-shot readback when this process has lost its CoreGraphics mode list.
      * @return A verified snapshot. Identity errors and persistent failures propagate.
      */
     static func readDuringTransition(snapshot: () throws -> [Screen], remaining: () -> Double,
-                                     pause: (TimeInterval) -> Void) throws -> [Screen] {
+                                     pause: (TimeInterval) -> Void,
+                                     probe: () -> [Screen]? = { nil }) throws -> [Screen] {
         var delay = 0.02
+        var probed = false
         while true {
             do { return try snapshot() }
             catch let failure as Failure where failure.description.hasPrefix("mode_unavailable_") {
+                if delay >= 0.16, !probed, remaining() > 0.08 {
+                    probed = true
+                    if let verified = probe() { return verified }
+                }
                 let budget = remaining()
                 guard budget > 0 else { throw failure }
                 pause(min(budget, delay))
@@ -87,31 +95,74 @@ struct Screen: Codable, Equatable {
         }
     }
 
-    /// @brief Never publish a partially read list, even for a temporarily inactive mirror receiver.
-    private static func snapshot() throws -> [Screen] {
+    /**
+     * @brief Query the same executable without initializing its host, menu, listener or watchdog.
+     *
+     * @param deadline Remaining transaction deadline in system uptime.
+     * @return A single complete snapshot verified against local state, or nil on disagreement or timeout.
+     */
+    private static func independentSnapshot(until deadline: Double) -> [Screen]? {
+        guard let executable = Bundle.main.executableURL, executable.lastPathComponent == "Sunshine",
+              !CommandLine.arguments.contains("--bridge-snapshot") else { return nil }
+        let process = Process()
+        let output = Pipe()
+        let finished = DispatchSemaphore(value: 0)
+        process.executableURL = executable
+        process.arguments = ["--bridge-snapshot"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in finished.signal() }
+        do { try process.run() } catch { return nil }
+        let budget = min(0.45, max(0, deadline - now()))
+        guard finished.wait(timeout: .now() + budget) == .success else {
+            if process.isRunning { process.terminate() }
+            return nil
+        }
+        guard process.terminationStatus == 0,
+              let data = try? output.fileHandleForReading.read(upToCount: 4096), data.count < 4096,
+              let candidate = try? JSONDecoder().decode([Screen].self, from: data),
+              let local = try? snapshot(confirming: candidate), now() < deadline,
+              candidate == local else { return nil }
+        return candidate
+    }
+
+    /**
+     * @brief Enumerate all live identities and use a same-process mode whenever one is available.
+     *
+     * @param confirming Independent readback to cross-check when the current mode list is empty.
+     * @return All online displays, sorted for exact comparison across processes.
+     */
+    static func snapshot(confirming: [Screen]? = nil) throws -> [Screen] {
         var ids = Array(repeating: UInt32(0), count: 64)
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success,
               count > 0, count < ids.count else { throw Failure("enumeration_failed") }
         var result = [Screen]()
         for id in ids.prefix(Int(count)) {
-            guard let mode = CGDisplayCopyDisplayMode(id) else {
-                // Requery the mode list during hot-plug. Never substitute a
-                // supported mode for the missing, currently selected mode.
-                _ = CGDisplayCopyAllDisplayModes(id, nil)
+            let bounds = CGDisplayBounds(id)
+            let selected: Mode
+            if let mode = CGDisplayCopyDisplayMode(id) {
+                selected = Mode(mode)
+            } else if let match = confirming?.first(where: { $0.id == id }),
+                      bounds.width == CGFloat(match.mode.w), bounds.height == CGFloat(match.mode.h) {
+                selected = match.mode
+            } else {
                 throw Failure("mode_unavailable_\(id)")
             }
             let uuid = SDBUUID(id)
             guard !uuid.isEmpty, !result.contains(where: { $0.uuid == uuid }) else {
                 throw Failure("ambiguous_display")
             }
-            let origin = CGDisplayBounds(id).origin
+            let origin = bounds.origin
             result.append(Screen(uuid: uuid, id: id, x: Int32(origin.x), y: Int32(origin.y),
-                                 mode: Mode(mode), active: CGDisplayIsActive(id) != 0,
+                                 mode: selected, active: CGDisplayIsActive(id) != 0,
                                  online: CGDisplayIsOnline(id) != 0, main: CGMainDisplayID() == id,
                                  mirrored: CGDisplayIsInMirrorSet(id) != 0, mirrors: CGDisplayMirrorsDisplay(id)))
         }
-        return result.sorted { $0.uuid < $1.uuid }
+        result.sort { $0.uuid < $1.uuid }
+        if let confirming, confirming != result { throw Failure("external_layout_changed") }
+        return result
     }
 
     var usable: Bool { online && active && !mirrored && mirrors == 0 }
@@ -411,6 +462,14 @@ public final class DisplayManager: OutputDriver {
     }
 
     deinit { CGDisplayRemoveReconfigurationCallback(notify, nil) }
+
+    /// @brief Return only the current layout for a local readback helper, without recursing into recovery.
+    /// @return A bounded JSON document for the owning bridge process.
+    public static func snapshotJSON() throws -> String {
+        let layout = try Screen.snapshot()
+        guard layout.count <= 3 else { throw Failure("multiple_existing_displays") }
+        return String(decoding: try JSONEncoder().encode(layout), as: UTF8.self)
+    }
 
     public static func diagnostics() throws -> String {
         let outputs = try Screen.read()

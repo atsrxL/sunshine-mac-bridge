@@ -99,6 +99,8 @@ public func controlEntry() -> Int32 {
                 }
                 if byte == 0 { break }
             }
+        case "snapshot":
+            print(try DisplayManager.snapshotJSON())
         case "inspect":
             print(try DisplayManager.diagnostics())
         case "status", "pause", "unpause", "recover", "rotate":

@@ -56,6 +56,35 @@ final class MirrorTests: XCTestCase {
         }, remaining: { 1 }, pause: { _ in XCTFail("Identity errors must not be retried") }))
     }
 
+    /// @brief Use at most one independent probe per read and never invoke it for ambiguous identities.
+    func testStaleModeCacheProbeIsBounded() throws {
+        let (_, source, sink) = pair()
+        var elapsed = 0.0
+        var probes = 0
+        let recovered = try Screen.readDuringTransition(snapshot: {
+            throw Failure("mode_unavailable_3")
+        }, remaining: { 1.0 - elapsed }, pause: { elapsed += $0 }, probe: {
+            probes += 1
+            return [source, sink]
+        })
+        XCTAssertEqual(recovered, [source, sink])
+        XCTAssertEqual(probes, 1)
+        elapsed = 0
+        XCTAssertThrowsError(try Screen.readDuringTransition(snapshot: {
+            throw Failure("mode_unavailable_3")
+        }, remaining: { 2.0 - elapsed }, pause: { elapsed += $0 }, probe: {
+            probes += 1
+            return nil
+        }))
+        XCTAssertEqual(probes, 2)
+        XCTAssertThrowsError(try Screen.readDuringTransition(snapshot: {
+            throw Failure("ambiguous_display")
+        }, remaining: { 2.0 }, pause: { _ in }, probe: {
+            XCTFail("Never probe for identity errors")
+            return nil
+        }))
+    }
+
     /// @brief Other panels never opt into a PiKVM mirror by substring.
     func testPiKVMName() {
         for name in ["PiKVM", "PiKVM V3", "  pikvm V4"] { XCTAssertTrue(Screen.isPiKVMName(name)) }
