@@ -52,7 +52,32 @@ struct Screen: Codable, Equatable {
     var active, online, main, mirrored: Bool
     var mirrors: UInt32
 
+    /// @brief Read a complete topology without blocking the main thread on HDMI renegotiation.
     static func read() throws -> [Screen] {
+        if Thread.isMainThread { return try snapshot() }
+        return try readDuringTransition(snapshot: snapshot, pause: Thread.sleep(forTimeInterval:))
+    }
+
+    /**
+     * @brief Retry a transient missing display mode for at most 620 ms of backoff.
+     *
+     * @param snapshot Read the entire online set and its modes anew on each attempt.
+     * @param pause Sleep on the display worker while WindowServer finishes a mode transition.
+     * @return A complete fresh layout. Identity errors and persistent failures propagate.
+     */
+    static func readDuringTransition(snapshot: () throws -> [Screen],
+                                     pause: (TimeInterval) -> Void) throws -> [Screen] {
+        for delay in [0.02, 0.04, 0.08, 0.12, 0.16, 0.20] {
+            do { return try snapshot() }
+            catch let failure as Failure where failure.description.hasPrefix("mode_unavailable_") {
+                pause(delay)
+            }
+        }
+        return try snapshot()
+    }
+
+    /// @brief Never publish a partially read list, even for a temporarily inactive mirror receiver.
+    private static func snapshot() throws -> [Screen] {
         var ids = Array(repeating: UInt32(0), count: 64)
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success,

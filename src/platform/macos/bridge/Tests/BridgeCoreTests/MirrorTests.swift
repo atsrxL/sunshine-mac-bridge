@@ -25,6 +25,31 @@ final class MirrorTests: XCTestCase {
         return (journal, source, sink)
     }
 
+    /// @brief Retry missing HDMI modes, retaining neither stale IDs nor partial topology snapshots.
+    func testTransientReceiverModeReadback() throws {
+        let (record, source, sink) = pair()
+        var attempts = 0
+        var waited = 0.0
+        let live = try Screen.readDuringTransition(snapshot: {
+            attempts += 1
+            if attempts < 3 { throw Failure("mode_unavailable_3") }
+            return [sink, source]
+        }, pause: { waited += $0 })
+        XCTAssertTrue(record.ownsMirror(live))
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(waited, 0.06, accuracy: 0.001)
+        waited = 0
+        XCTAssertThrowsError(try Screen.readDuringTransition(snapshot: {
+            throw Failure("mode_unavailable_3")
+        }, pause: { waited += $0 })) {
+            XCTAssertEqual($0 as? Failure, Failure("mode_unavailable_3"))
+        }
+        XCTAssertEqual(waited, 0.62, accuracy: 0.001)
+        XCTAssertThrowsError(try Screen.readDuringTransition(snapshot: {
+            throw Failure("ambiguous_display")
+        }, pause: { _ in XCTFail("Identity errors must not be retried") }))
+    }
+
     /// @brief Other panels never opt into a PiKVM mirror by substring.
     func testPiKVMName() {
         for name in ["PiKVM", "PiKVM V3", "  pikvm V4"] { XCTAssertTrue(Screen.isPiKVMName(name)) }
