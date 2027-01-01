@@ -313,6 +313,30 @@ final class PhysicalTests: XCTestCase {
         XCTAssertEqual(headlessRig.calls[0].1, true)
     }
 
+    /// @brief Restore the only physical panel before reading topology when the virtual output disappeared.
+    func testRestoreWithRetainedVirtualObjectAndZeroOnlineDisplays() throws {
+        var (record, _, virtual) = try makeFixture()
+        var panel = try XCTUnwrap(record.original.first)
+        record.disconnectSession = "session"
+        panel.online = false
+        panel.active = false
+        virtual.online = false
+        virtual.active = false
+        let rig = DisplayRig([panel, virtual])
+        XCTAssertThrowsError(try rig.io.readScreens())
+        let dir = URL(fileURLWithPath: "/tmp/sdb-zero-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Paths(root: dir).ensure()
+        let journal = dir.appendingPathComponent("layout.json")
+        try JSONEncoder().encode(record).write(to: journal)
+        let manager = DisplayManager(directory: dir)
+        try manager.restore(using: rig.io, retainedID: virtual.id)
+        XCTAssertEqual(rig.calls.map { $0.0 }, [panel.id])
+        XCTAssertTrue(rig.calls[0].1)
+        XCTAssertEqual(try rig.io.readScreens(), record.original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
+    }
+
     func testUnmappedHDMIIDIsScopedToTheLoginThatDisabledIt() throws {
         var (record, physical, virtual) = try makeFixture()
         let rig = DisplayRig([virtual])

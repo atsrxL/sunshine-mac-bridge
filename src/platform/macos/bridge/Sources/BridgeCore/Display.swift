@@ -52,28 +52,39 @@ struct Screen: Codable, Equatable {
     var active, online, main, mirrored: Bool
     var mirrors: UInt32
 
-    /// @brief Read a complete topology without blocking the main thread on HDMI renegotiation.
-    static func read() throws -> [Screen] {
+    /// @brief Use a short retry window for ordinary readbacks.
+    static func read() throws -> [Screen] { try read(until: now() + 0.62) }
+
+    /**
+     * @brief Wait for HDMI mode discovery within the current transaction budget.
+     * @param deadline Absolute uptime deadline, including any time spent in CoreGraphics.
+     * @return A complete fresh display list, without sleeping on the AppKit thread.
+     */
+    static func read(until deadline: Double) throws -> [Screen] {
         if Thread.isMainThread { return try snapshot() }
-        return try readDuringTransition(snapshot: snapshot, pause: Thread.sleep(forTimeInterval:))
+        return try readDuringTransition(snapshot: snapshot, remaining: { deadline - now() },
+                                        pause: Thread.sleep(forTimeInterval:))
     }
 
     /**
-     * @brief Retry a transient missing display mode for at most 620 ms of backoff.
-     *
-     * @param snapshot Read the entire online set and its modes anew on each attempt.
-     * @param pause Sleep on the display worker while WindowServer finishes a mode transition.
-     * @return A complete fresh layout. Identity errors and persistent failures propagate.
+     * @brief Retry only transient missing modes. Never combine records from different snapshots.
+     * @param snapshot Read all displays and modes again on each attempt.
+     * @param remaining Seconds left before the deadline.
+     * @param pause Sleep on the worker while WindowServer finishes its transition.
+     * @return A verified snapshot. Identity errors and persistent failures propagate.
      */
-    static func readDuringTransition(snapshot: () throws -> [Screen],
+    static func readDuringTransition(snapshot: () throws -> [Screen], remaining: () -> Double,
                                      pause: (TimeInterval) -> Void) throws -> [Screen] {
-        for delay in [0.02, 0.04, 0.08, 0.12, 0.16, 0.20] {
+        var delay = 0.02
+        while true {
             do { return try snapshot() }
             catch let failure as Failure where failure.description.hasPrefix("mode_unavailable_") {
-                pause(delay)
+                let budget = remaining()
+                guard budget > 0 else { throw failure }
+                pause(min(budget, delay))
+                delay = min(0.16, delay * 2)
             }
         }
-        return try snapshot()
     }
 
     /// @brief Never publish a partially read list, even for a temporarily inactive mirror receiver.
@@ -84,7 +95,12 @@ struct Screen: Codable, Equatable {
               count > 0, count < ids.count else { throw Failure("enumeration_failed") }
         var result = [Screen]()
         for id in ids.prefix(Int(count)) {
-            guard let mode = CGDisplayCopyDisplayMode(id) else { throw Failure("mode_unavailable_\(id)") }
+            guard let mode = CGDisplayCopyDisplayMode(id) else {
+                // Requery the mode list during hot-plug. Never substitute a
+                // supported mode for the missing, currently selected mode.
+                _ = CGDisplayCopyAllDisplayModes(id, nil)
+                throw Failure("mode_unavailable_\(id)")
+            }
             let uuid = SDBUUID(id)
             guard !uuid.isEmpty, !result.contains(where: { $0.uuid == uuid }) else {
                 throw Failure("ambiguous_display")
@@ -364,7 +380,8 @@ public final class DisplayManager: OutputDriver {
     /// Preserve the virtual mode across mirror negotiation. A rejected mirror
     /// may fall back only to the original verified two-screen arrangement.
     private func mirror(_ record: inout Journal, output: SDBOutput, target: Target, until deadline: Double) throws {
-        guard try record.canUndo(Screen.read()) else {
+        // Reserve time for the mirror transaction after HDMI enumeration.
+        guard try record.canUndo(Screen.read(until: deadline - 2)) else {
             throw Failure("external_layout_changed")
         }
         let id = output.displayID
@@ -444,7 +461,7 @@ public final class DisplayManager: OutputDriver {
         journal = record
         let mirrorPiKVM = !disconnectPhysical && before[0].isPiKVM
         try waitFor("virtual_not_active", until: deadline) {
-            let layout = try Screen.read()
+            let layout = try Screen.read(until: deadline)
             if let pair = record.automaticMirror(in: layout, ownedID: output.displayID), pair.ownsMirror(layout) {
                 record = pair
                 return true
@@ -456,7 +473,7 @@ public final class DisplayManager: OutputDriver {
         // Persist the receiver before mode selection, including if the system
         // finished restoring a cached mirror just after our first readback.
         if record.mirrorRequested != true,
-           let pair = record.automaticMirror(in: try Screen.read(), ownedID: output.displayID) {
+           let pair = record.automaticMirror(in: try Screen.read(until: deadline - 2), ownedID: output.displayID) {
             record = pair
         }
         try save(record)
@@ -477,7 +494,7 @@ public final class DisplayManager: OutputDriver {
             try save(record)
         }
         try ensureVirtualModeAndSRGB(output: output, target: target, deadline: deadline)
-        let current = try Screen.read()
+        let current = try Screen.read(until: deadline - 2)
         let expected = try record.plannedLayout(current, adding: id, target: target, width: width,
                                                 afterUnmirror: wasMirrored)
         record.ownedLayout = expected
@@ -570,7 +587,7 @@ public final class DisplayManager: OutputDriver {
 
     /// Rejoin the same two displays after an in-place mode switch.
     private func reattachMirror(_ record: Journal, output: SDBOutput, target: Target, deadline: Double) throws {
-        let layout = try Screen.read()
+        let layout = try Screen.read(until: deadline)
         guard now() < deadline else { throw Failure("expired") }
         guard record.mirrorRequested == true, record.canChangeMode(in: layout, id: output.displayID),
               let panel = record.original.first else {
@@ -809,25 +826,26 @@ public final class DisplayManager: OutputDriver {
     }
 
     public func restore() throws {
-        try restore(using: .live)
+        try restore(using: .live, retainedID: owned?.displayID)
     }
 
     /// @brief Release only this host's display and verify recovery again before retiring the journal.
     /// @param io Physical operations and readback, injectable for recovery replay.
-    func restore(using io: PhysicalIO) throws {
+    /// @param retainedID Live display ID from this process, never inferred from the persisted journal.
+    func restore(using io: PhysicalIO, retainedID: UInt32? = nil) throws {
         if journal == nil && FileManager.default.fileExists(atPath: file.path) {
             journal = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: file))
         }
         guard var record = journal else { return }
-        // A deadline or failed journal write can interrupt initial attachment
-        // before mirrorRequested is on disk. Only the live owner may infer it.
-        if let output = owned, record.mirrorRequested != true,
-           let pair = record.automaticMirror(in: try io.readScreens(), ownedID: output.displayID) {
-            record = pair
-            journal = pair
-        }
         do {
+            // An offline HDMI panel may leave zero readable displays. Bring
+            // it back before any operation that requires a complete snapshot.
             try reconnect(record, using: io)
+            if record.disconnectSession == nil, record.mirrorRequested != true, let retainedID,
+               let pair = record.automaticMirror(in: try io.readScreens(), ownedID: retainedID) {
+                record = pair
+                journal = pair
+            }
             if record.mirrorRequested == true { try detachMirror(record, using: io) }
         } catch {
             // The new desktop can need our source to disappear before it can

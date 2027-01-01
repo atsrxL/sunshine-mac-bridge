@@ -34,20 +34,26 @@ final class MirrorTests: XCTestCase {
             attempts += 1
             if attempts < 3 { throw Failure("mode_unavailable_3") }
             return [sink, source]
-        }, pause: { waited += $0 })
+        }, remaining: { 0.62 - waited }, pause: { waited += $0 })
         XCTAssertTrue(record.ownsMirror(live))
         XCTAssertEqual(attempts, 3)
         XCTAssertEqual(waited, 0.06, accuracy: 0.001)
         waited = 0
         XCTAssertThrowsError(try Screen.readDuringTransition(snapshot: {
             throw Failure("mode_unavailable_3")
-        }, pause: { waited += $0 })) {
+        }, remaining: { 0.62 - waited }, pause: { waited += $0 })) {
             XCTAssertEqual($0 as? Failure, Failure("mode_unavailable_3"))
         }
         XCTAssertEqual(waited, 0.62, accuracy: 0.001)
+        waited = 0
+        let slow = try Screen.readDuringTransition(snapshot: {
+            guard waited > 1.5 else { throw Failure("mode_unavailable_3") }
+            return [source, sink]
+        }, remaining: { 2.5 - waited }, pause: { waited += $0 })
+        XCTAssertTrue(record.ownsMirror(slow))
         XCTAssertThrowsError(try Screen.readDuringTransition(snapshot: {
             throw Failure("ambiguous_display")
-        }, pause: { _ in XCTFail("Identity errors must not be retried") }))
+        }, remaining: { 1 }, pause: { _ in XCTFail("Identity errors must not be retried") }))
     }
 
     /// @brief Other panels never opt into a PiKVM mirror by substring.
